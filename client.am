@@ -1,0 +1,184 @@
+// amalgame-ev-ocpi — calls to another party.
+//
+// OcpiClient sends one request with the OCPI headers (Authorization
+// "Token ...", base64 from 2.2 on; X-Request-ID and X-Correlation-ID;
+// the OCPI-from / OCPI-to routing headers when the parties are known,
+// 2.2 and later) and reads the response envelope into an OcpiResult.
+// GetAll follows the pagination Link headers.
+//
+// The calls block the calling thread (net-http's HttpClient): the
+// server runs one thread per connection, and the pushes to other
+// parties run on the outbox thread, so a slow party never blocks the
+// requests of the others.
+
+namespace Amalgame.Ev.Ocpi
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+
+public class OcpiResult {
+    public HttpStatus: int        // 0: no HTTP response (connection, timeout)
+    public StatusCode: int        // OCPI status_code, 0 when absent
+    public Message:    string
+    public Data:       JsonValue  // `data` of the envelope (null value when absent)
+    public Body:       string
+    public Next:       string     // URL of the next page (Link rel="next"), "" on the last
+    public Total:      int        // X-Total-Count, -1 when absent
+    public Limit:      int        // X-Limit, -1 when absent
+    public Error:      string     // why the call failed, "" when it did not
+
+    public OcpiResult() {
+        this.HttpStatus = 0
+        this.StatusCode = 0
+        this.Message = ""
+        this.Data = new JsonValue()
+        this.Body = ""
+        this.Next = ""
+        this.Total = -1
+        this.Limit = -1
+        this.Error = ""
+    }
+
+    public bool Ok() {
+        return String_Length(this.Error) == 0 && this.HttpStatus >= 200 && this.HttpStatus < 300
+            && this.StatusCode >= 1000 && this.StatusCode < 2000
+    }
+
+    public string Describe() {
+        if (this.Ok()) { return "ok" }
+        if (String_Length(this.Error) > 0) { return this.Error }
+        return "HTTP " + String_FromInt(this.HttpStatus) + ", OCPI " + String_FromInt(this.StatusCode) + " " + this.Message
+    }
+}
+
+public class OcpiClient {
+    public Version:     string
+    public Token:       string
+    public FromCountry: string
+    public FromParty:   string
+    public ToCountry:   string
+    public ToParty:     string
+    public TimeoutMs:   int
+    public Correlation: string
+    public Last:        OcpiResult    // the last page GetAll fetched
+
+    public OcpiClient() {
+        this.Version = "2.2.1"
+        this.Token = ""
+        this.FromCountry = ""
+        this.FromParty = ""
+        this.ToCountry = ""
+        this.ToParty = ""
+        this.TimeoutMs = 10000
+        this.Correlation = ""
+        this.Last = null
+    }
+
+    public static OcpiClient New(string version, string token) {
+        let c = new OcpiClient()
+        c.Version = version
+        c.Token = token
+        return c
+    }
+
+    // A client for `p` (its version and our outgoing token), with the
+    // routing headers from us (countryCode, partyId) to it.
+    public static OcpiClient For(OcpiParty p, string countryCode, string partyId) {
+        let c = OcpiClient.New(p.Version, p.OutgoingToken)
+        c.FromCountry = countryCode
+        c.FromParty = partyId
+        c.ToCountry = p.CountryCode
+        c.ToParty = p.PartyId
+        return c
+    }
+
+    public OcpiClient WithTimeoutMs(int ms) { this.TimeoutMs = ms; return this }
+
+    // Keep the X-Correlation-ID of the request being served (a call
+    // made because of it), "" for a new one per call.
+    public OcpiClient WithCorrelation(string id) { this.Correlation = id; return this }
+
+    public OcpiResult Get(string url) { return this.Call("GET", url, null) }
+    public OcpiResult Post(string url, JsonValue body) { return this.Call("POST", url, body) }
+    public OcpiResult Put(string url, JsonValue body) { return this.Call("PUT", url, body) }
+    public OcpiResult Patch(string url, JsonValue body) { return this.Call("PATCH", url, body) }
+    public OcpiResult Delete(string url) { return this.Call("DELETE", url, null) }
+
+    public OcpiResult Call(string method, string url, JsonValue body) {
+        let res = new OcpiResult()
+        var b: HttpRequestBuilder = HttpClient.Request(method, url)
+        b = b.Header("Authorization", Ocpi.AuthHeader(this.Version, this.Token))
+        b = b.Header("Accept", "application/json")
+        b = b.Header("X-Request-ID", Ocpi.NewToken())
+        if (!Ocpi.Is211(this.Version)) {
+            var corr: string = this.Correlation
+            if (String_Length(corr) == 0) { corr = Ocpi.NewToken() }
+            b = b.Header("X-Correlation-ID", corr)
+            if (String_Length(this.FromCountry) > 0 && String_Length(this.ToCountry) > 0) {
+                b = b.Header("OCPI-from-country-code", this.FromCountry)
+                b = b.Header("OCPI-from-party-id", this.FromParty)
+                b = b.Header("OCPI-to-country-code", this.ToCountry)
+                b = b.Header("OCPI-to-party-id", this.ToParty)
+            }
+        }
+        if (body != null) {
+            b = b.BodyJson(Json.Encode(body))
+        } else {
+            if (method == "POST" || method == "PUT" || method == "PATCH") { b = b.BodyJson("{}") }
+        }
+        b = b.Timeout(this.TimeoutMs)
+        let resp: HttpResponse = b.Send()
+        res.HttpStatus = resp.StatusCode
+        res.Body = resp.BodyText
+        if (resp.StatusCode == 0) {
+            res.Error = method + " " + url + ": " + resp.BodyText
+            return res
+        }
+        let total: string = HttpParser.HeaderValue(resp, "x-total-count")
+        if (String_Length(total) > 0) { res.Total = String_ToInt(total) }
+        let limit: string = HttpParser.HeaderValue(resp, "x-limit")
+        if (String_Length(limit) > 0) { res.Limit = String_ToInt(limit) }
+        res.Next = OcpiClient.NextLink(HttpParser.HeaderValue(resp, "link"))
+        let env: JsonValue = OcpiJson.Parse(resp.BodyText)
+        if (env == null || !env.IsObject()) {
+            res.Error = method + " " + url + ": HTTP " + String_FromInt(resp.StatusCode) + ", the body is not an OCPI response"
+            return res
+        }
+        res.StatusCode = OcpiJson.Int(env, "status_code")
+        res.Message = OcpiJson.Str(env, "status_message")
+        res.Data = env.Get("data")
+        return res
+    }
+
+    // The URL of a Link header's rel="next" part, "" when there is none.
+    public static string NextLink(string link) {
+        if (String_IndexOf(link, "rel=\"next\"") < 0 && String_IndexOf(link, "rel=next") < 0) { return "" }
+        let a: int = String_IndexOf(link, "<")
+        let b: int = String_IndexOf(link, ">")
+        if (a < 0 || b <= a) { return "" }
+        return String_Substring(link, a + 1, b - a - 1)
+    }
+
+    // GET every page of a list starting at `url`, calling `each` with
+    // every object. The number of objects, or -1 when a page failed
+    // (`Last` has the failing result).
+    public int GetAll(string url, Closure<JsonValue, int> each) {
+        var next: string = url
+        var count: int = 0
+        var pages: int = 0
+        while (String_Length(next) > 0 && pages < 10000) {
+            let r: OcpiResult = this.Get(next)
+            this.Last = r
+            if (!r.Ok()) { return -1 }
+            let d: JsonValue = r.Data
+            let n: int = d.Length()
+            for i in 0..n {
+                each(d.At(i))
+                count = count + 1
+            }
+            next = r.Next
+            pages = pages + 1
+        }
+        return count
+    }
+}

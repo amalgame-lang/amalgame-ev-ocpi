@@ -1,0 +1,314 @@
+// amalgame-ev-ocpi — checks OCPI objects against the data model of a
+// version, and projects objects onto a version.
+//
+// The model of each version (objects with their fields, types, lengths
+// and cardinality; enum values) is extracted from the specification by
+// tools/extract_model.py and embedded by tools/gen.py in
+// runtime/Amalgame_Ev_Ocpi_Model.h: {"o": {Object: [[field, type, card]]},
+// "e": {Enum: [values]}, "x": [open enums]}. Types: "string:N",
+// "cistring:N", "url", "datetime", "int", "number", "boolean", an object
+// or enum name; card "1", "?", "*" (list) or "+" (list, at least one).
+//
+// A failed check is OCPI status 2001 (invalid or missing parameters).
+// Fields the model does not know are accepted (OCPI receivers ignore
+// unknown fields; 2.3.0 makes that rule explicit). Open enums (2.3.0)
+// accept any value; closed enums only the listed values. Projecting
+// onto a version leaves out the values of enum lists that the version
+// does not define.
+
+namespace Amalgame.Ev.Ocpi
+
+import Amalgame.Formats.Json
+
+public class OcpiCheck {
+    public Ok:   bool
+    public Text: string    // the first failure, with its JSON path
+
+    public OcpiCheck() {
+        this.Ok = true
+        this.Text = ""
+    }
+
+    public void Fail(string text) {
+        if (!this.Ok) { return }
+        this.Ok = false
+        this.Text = text
+    }
+}
+
+public class OcpiValidator {
+    public OcpiValidator() {}
+
+    // The parsed model of a version.
+    public static JsonValue Table(string version) {
+        let key: int = Ocpi.Key(version)
+        var t: JsonValue = null
+        @c { t = amocpi_table_get(key); }
+        if (t != null) { return t }
+        var text: string = ""
+        @c { text = (code_string) amocpi_model_text(key); }
+        let r: JsonResult = Json.Parse(text)
+        let v: JsonValue = r.Value
+        @c { amocpi_table_set(key, v); }
+        return v
+    }
+
+    public static bool HasObject(string version, string name) {
+        return OcpiValidator.Table(version).Get("o").Has(name)
+    }
+
+    // Field names of `name` in `version` (empty when unknown).
+    public static List<string> Fields(string version, string name) {
+        let out = new List<string>()
+        let spec: JsonValue = OcpiValidator.Table(version).Get("o").Get(name)
+        let n: int = spec.Length()
+        for i in 0..n {
+            out.Add(spec.At(i).At(0).AsString())
+        }
+        return out
+    }
+
+    public static List<string> EnumValues(string version, string name) {
+        let out = new List<string>()
+        let vals: JsonValue = OcpiValidator.Table(version).Get("e").Get(name)
+        let n: int = vals.Length()
+        for i in 0..n {
+            out.Add(vals.At(i).AsString())
+        }
+        return out
+    }
+
+    // Check `v` as an object `name` of `version`. With partial = true
+    // (a PATCH body) required fields may be absent.
+    public static OcpiCheck Check(string version, string name, JsonValue v, bool partial) {
+        let chk = new OcpiCheck()
+        let tbl: JsonValue = OcpiValidator.Table(version)
+        if (v == null || !v.IsObject()) {
+            chk.Fail(name + ": expected a JSON object")
+            return chk
+        }
+        OcpiValidator.checkObject(tbl, name, v, partial, name, chk)
+        return chk
+    }
+
+    public static OcpiCheck CheckText(string version, string name, string text, bool partial) {
+        let r: JsonResult = Json.Parse(text)
+        if (!r.Ok) {
+            let chk = new OcpiCheck()
+            chk.Fail("body is not valid JSON")
+            return chk
+        }
+        return OcpiValidator.Check(version, name, r.Value, partial)
+    }
+
+    public static void checkObject(JsonValue tbl, string name, JsonValue v, bool partial, string path, OcpiCheck chk) {
+        let spec: JsonValue = tbl.Get("o").Get(name)
+        let n: int = spec.Length()
+        for i in 0..n {
+            if (!chk.Ok) { return }
+            let f: JsonValue = spec.At(i)
+            let fname: string = f.At(0).AsString()
+            let ftype: string = f.At(1).AsString()
+            let card: string = f.At(2).AsString()
+            let fv: JsonValue = v.Get(fname)
+            let p: string = path + "." + fname
+            if (!v.Has(fname) || fv.IsNull()) {
+                if (!partial && (card == "1" || card == "+")) {
+                    chk.Fail(p + " is required")
+                }
+            } else {
+                if (card == "*" || card == "+") {
+                    if (!fv.IsArray()) {
+                        chk.Fail(p + ": expected a list")
+                        return
+                    }
+                    let m: int = fv.Length()
+                    if (card == "+" && m == 0 && !partial) {
+                        chk.Fail(p + ": at least one element is required")
+                        return
+                    }
+                    for j in 0..m {
+                        OcpiValidator.checkValue(tbl, ftype, fv.At(j), p + "[" + String_FromInt(j) + "]", chk)
+                    }
+                } else {
+                    OcpiValidator.checkValue(tbl, ftype, fv, p, chk)
+                }
+            }
+        }
+    }
+
+    public static void checkValue(JsonValue tbl, string ftype, JsonValue v, string path, OcpiCheck chk) {
+        if (!chk.Ok) { return }
+        var base: string = ftype
+        var maxLen: int = 0
+        let colon: int = String_IndexOf(ftype, ":")
+        if (colon > 0) {
+            base = String_Substring(ftype, 0, colon)
+            maxLen = String_ToInt(String_Substring(ftype, colon + 1, -1))
+        }
+        if (base == "string" || base == "cistring" || base == "url") {
+            if (!v.IsString()) {
+                chk.Fail(path + ": expected a string")
+                return
+            }
+            if (base == "url" && maxLen == 0) { maxLen = 255 }
+            if (maxLen > 0 && Ocpi.Utf8Len(v.AsString()) > maxLen) {
+                chk.Fail(path + ": longer than " + String_FromInt(maxLen) + " characters")
+            }
+            return
+        }
+        if (base == "datetime") {
+            if (!v.IsString() || Ocpi.ParseTime(v.AsString()) < 0) {
+                chk.Fail(path + ": expected a date-time (RFC 3339)")
+            }
+            return
+        }
+        if (base == "int") {
+            if (!v.IsInt()) {
+                chk.Fail(path + ": expected an integer")
+            }
+            return
+        }
+        if (base == "number") {
+            if (!v.IsNumber()) {
+                chk.Fail(path + ": expected a number")
+            }
+            return
+        }
+        if (base == "boolean") {
+            if (!v.IsBool()) {
+                chk.Fail(path + ": expected true or false")
+            }
+            return
+        }
+        if (tbl.Get("o").Has(base)) {
+            if (!v.IsObject()) {
+                chk.Fail(path + ": expected an object (" + base + ")")
+                return
+            }
+            OcpiValidator.checkObject(tbl, base, v, false, path, chk)
+            return
+        }
+        if (tbl.Get("e").Has(base)) {
+            if (!v.IsString()) {
+                chk.Fail(path + ": expected a string (" + base + ")")
+                return
+            }
+            if (OcpiValidator.isOpen(tbl, base)) { return }
+            let vals: JsonValue = tbl.Get("e").Get(base)
+            let s: string = v.AsString()
+            let n: int = vals.Length()
+            for i in 0..n {
+                if (vals.At(i).AsString() == s) { return }
+            }
+            chk.Fail(path + ": " + s + " is not a " + base + " value")
+            return
+        }
+        // a type the model does not describe (ModuleID, VersionNumber...):
+        // any scalar is accepted
+    }
+
+    public static bool isOpen(JsonValue tbl, string name) {
+        let x: JsonValue = tbl.Get("x")
+        let n: int = x.Length()
+        for i in 0..n {
+            if (x.At(i).AsString() == name) { return true }
+        }
+        return false
+    }
+
+    // A copy of `v` (an object `name`, 2.2.1 shape) keeping only the
+    // fields `version` defines, recursively: what a 2.2.1 party gets from
+    // an object that also carries 2.3.0 fields. Projecting onto 2.3.0
+    // also converts what 2.3.0 changed: a Price (excl_vat / incl_vat
+    // -> before_taxes / taxes), the Tariff min_price / max_price
+    // (PriceLimit) and the required Tariff.tax_included (NO when absent:
+    // 2.2.1 prices exclude VAT). Values are shared with `v`.
+    public static JsonValue Project(string version, string name, JsonValue v) {
+        let tbl: JsonValue = OcpiValidator.Table(version)
+        return OcpiValidator.projectObject(tbl, name, v, version == "2.3.0")
+    }
+
+    public static JsonValue price23(JsonValue v, string name) {
+        let o = OcpiJson.NewObject()
+        let ex: float = OcpiJson.Num(v, "excl_vat")
+        OcpiJson.PutNum(o, "before_taxes", ex)
+        if (v.Has("incl_vat")) {
+            let inc: float = OcpiJson.Num(v, "incl_vat")
+            if (name == "PriceLimit") {
+                OcpiJson.PutNum(o, "after_taxes", inc)
+            } else {
+                let t = OcpiJson.NewObject()
+                OcpiJson.PutStr(t, "name", "VAT")
+                OcpiJson.PutNum(t, "amount", inc - ex)
+                OcpiJson.Add(o, "taxes", t)
+            }
+        }
+        return o
+    }
+
+    public static JsonValue projectObject(JsonValue tbl, string name, JsonValue v0, bool to230) {
+        var v: JsonValue = v0
+        if (v == null || !v.IsObject()) { return v }
+        if (to230 && (name == "Price" || name == "PriceLimit") && v.Has("excl_vat") && !v.Has("before_taxes")) {
+            v = OcpiValidator.price23(v, name)
+        }
+        if (to230 && name == "Tariff" && !v.Has("tax_included")) {
+            v = OcpiJson.Clone(v)
+            OcpiJson.PutStr(v, "tax_included", "NO")
+        }
+        let spec: JsonValue = tbl.Get("o").Get(name)
+        if (!spec.IsArray()) { return v }
+        let out = OcpiJson.NewObject()
+        let n: int = spec.Length()
+        for i in 0..n {
+            let f: JsonValue = spec.At(i)
+            let fname: string = f.At(0).AsString()
+            if (v.Has(fname)) {
+                let ftype: string = f.At(1).AsString()
+                let card: string = f.At(2).AsString()
+                var base: string = ftype
+                let colon: int = String_IndexOf(ftype, ":")
+                if (colon > 0) { base = String_Substring(ftype, 0, colon) }
+                let fv: JsonValue = v.Get(fname)
+                if (tbl.Get("o").Has(base)) {
+                    if ((card == "*" || card == "+") && fv.IsArray()) {
+                        let arr = OcpiJson.NewArray()
+                        let m: int = fv.Length()
+                        for j in 0..m {
+                            arr.AppendItem(OcpiValidator.projectObject(tbl, base, fv.At(j), to230))
+                        }
+                        out.AppendEntry(fname, arr)
+                    } else {
+                        out.AppendEntry(fname, OcpiValidator.projectObject(tbl, base, fv, to230))
+                    }
+                } else {
+                    if ((card == "*" || card == "+") && fv.IsArray() && tbl.Get("e").Has(base) && !OcpiValidator.isOpen(tbl, base)) {
+                        out.AppendEntry(fname, OcpiValidator.knownValues(tbl, base, fv))
+                    } else {
+                        out.AppendEntry(fname, fv)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // The values of a list of enum `name` that the version knows (a
+    // 2.2.1 capability or facility that 2.1.1 does not define is left out).
+    public static JsonValue knownValues(JsonValue tbl, string name, JsonValue list) {
+        let vals: JsonValue = tbl.Get("e").Get(name)
+        let out = OcpiJson.NewArray()
+        let n: int = list.Length()
+        let m: int = vals.Length()
+        for i in 0..n {
+            let s: string = list.At(i).AsString()
+            var known: bool = false
+            for j in 0..m {
+                if (vals.At(j).AsString() == s) { known = true }
+            }
+            if (known) { out.AppendItem(list.At(i)) }
+        }
+        return out
+    }
+}

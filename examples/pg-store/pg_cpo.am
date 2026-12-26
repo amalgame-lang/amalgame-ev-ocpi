@@ -1,0 +1,153 @@
+// Example: an OCPI CPO whose objects and registered parties are kept in
+// PostgreSQL (one table), so registrations, received tokens and published
+// objects survive a restart.
+//
+//   OCPI_PORT=8080 OCPI_URL=https://cpo.example.com/ocpi \
+//   OCPI_TOKEN_A=<token given to an eMSP> \
+//   DATABASE_URL="host=... dbname=ocpi user=... password=..." ./pg_cpo
+//
+// (libpq also reads PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE when
+// DATABASE_URL is empty.) The table is created at start-up:
+//
+//   ocpi_docs (kind, key, body, last_updated, seq)
+//
+// `seq` keeps the insertion order for pagination. A demo location is
+// published when the store has none. The CPO serves with one thread per
+// connection: the store closures take connections from a pool (which is
+// thread-safe; outside a fiber a waiting thread polls every 1 ms).
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Database.PostgreSQL
+import Amalgame.Ev.Ocpi
+
+// (a separate class: with amc 0.9.5 a lambda cannot call a static
+// method of its own enclosing class)
+public class Params {
+    public Params() {}
+    public static List<string> L(List<string> xs) { return xs }
+}
+
+public class PgStore {
+    public Pool: AmalgamePgPool
+
+    public PgStore(AmalgamePgPool pool) {
+        this.Pool = pool
+    }
+
+    public static bool Init(AmalgamePostgreSQL db) {
+        return PostgreSQL.Exec(db, "CREATE TABLE IF NOT EXISTS ocpi_docs (kind TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, last_updated BIGINT NOT NULL, seq BIGSERIAL, PRIMARY KEY (kind, key))")
+    }
+
+    public List<List<string>> Query(string sql, List<string> params) {
+        let db: AmalgamePostgreSQL = PostgreSQL.Acquire(this.Pool)
+        let rows: List<List<string>> = PostgreSQL.QueryBindAll(db, sql, params)
+        PostgreSQL.Release(this.Pool, db)
+        return rows
+    }
+
+    public bool Exec(string sql, List<string> params) {
+        let db: AmalgamePostgreSQL = PostgreSQL.Acquire(this.Pool)
+        let ok: bool = PostgreSQL.ExecBind(db, sql, params)
+        if (!ok) { Console.WriteLine("db: " + PostgreSQL.LastError(db)) }
+        PostgreSQL.Release(this.Pool, db)
+        return ok
+    }
+
+
+    // The OcpiStore: four closures over the pool.
+    public OcpiStore Store() {
+        let pg = this
+        let put = (d: OcpiDoc) => {
+            pg.Exec("INSERT INTO ocpi_docs (kind, key, body, last_updated) VALUES ($1, $2, $3, $4) ON CONFLICT (kind, key) DO UPDATE SET body = $3, last_updated = $4",
+                Params.L([d.Kind, d.Key, d.Body, String_FromInt(d.LastUpdated)]))
+            return 0
+        }
+        let get = (d: OcpiDoc) => {
+            let rows: List<List<string>> = pg.Query("SELECT body, last_updated FROM ocpi_docs WHERE kind = $1 AND key = $2", Params.L([d.Kind, d.Key]))
+            if (rows.Count() == 0) { return null }
+            return OcpiDoc.Of(d.Kind, d.Key, rows.Get(0).Get(0), String_ToInt(rows.Get(0).Get(1)))
+        }
+        let del = (d: OcpiDoc) => {
+            pg.Exec("DELETE FROM ocpi_docs WHERE kind = $1 AND key = $2", Params.L([d.Kind, d.Key]))
+            return 0
+        }
+        let list = (q: OcpiQuery) => {
+            // -1 = no bound: compare with bounds that always hold
+            var from: int = q.DateFrom
+            var to: int = q.DateTo
+            if (from < 0) { from = -9000000000000 }
+            if (to < 0) { to = 9000000000000 }
+            let p: List<string> = Params.L([q.Kind, String_FromInt(from), String_FromInt(to)])
+            let page = new OcpiPage()
+            let c: List<List<string>> = pg.Query("SELECT count(*) FROM ocpi_docs WHERE kind = $1 AND last_updated >= $2 AND last_updated < $3", p)
+            if (c.Count() > 0) { page.Total = String_ToInt(c.Get(0).Get(0)) }
+            let p2: List<string> = Params.L([q.Kind, String_FromInt(from), String_FromInt(to), String_FromInt(q.Offset), String_FromInt(q.Limit)])
+            let rows: List<List<string>> = pg.Query("SELECT body FROM ocpi_docs WHERE kind = $1 AND last_updated >= $2 AND last_updated < $3 ORDER BY seq OFFSET $4 LIMIT $5", p2)
+            let n: int = rows.Count()
+            for i in 0..n {
+                page.Items.Add(rows.Get(i).Get(0))
+            }
+            return page
+        }
+        return OcpiStore.Of(put, get, del, list)
+    }
+}
+
+public class Program {
+    public static string EnvOr(string k, string d) {
+        let v: string = Env_Get(k)
+        if (v == "") { return d }
+        return v
+    }
+
+    public static JsonValue DemoLocation() {
+        let now: string = Ocpi.Now()
+        let c = new OcpiConnector()
+        c.SetId("1").SetStandard("IEC_62196_T2").SetFormat("SOCKET").SetPowerType("AC_3_PHASE")
+        c.SetMaxVoltage(230).SetMaxAmperage(32).SetLastUpdated(now)
+        let e = new OcpiEVSE()
+        e.SetUid("DEMO-EVSE-1").SetEvseId("FR*AMA*EDEMO1").SetStatus("AVAILABLE").AddConnectors(c).SetLastUpdated(now)
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let l = new OcpiLocation()
+        l.SetId("DEMO-1").SetPublish(true).SetName("Demo site").SetAddress("1 rue de Rivoli").SetCity("Paris")
+        l.SetPostalCode("75001").SetCountry("FRA").SetCoordinates(g).SetTimeZone("Europe/Paris").AddEvses(e).SetLastUpdated(now)
+        return l.Raw
+    }
+
+    public static void Main(string[] args) {
+        let port: int = String_ToInt(Program.EnvOr("OCPI_PORT", "8080"))
+        let url: string = Program.EnvOr("OCPI_URL", "http://127.0.0.1:" + String_FromInt(port) + "/ocpi")
+        let dsn: string = Program.EnvOr("DATABASE_URL", "")
+        let db: AmalgamePostgreSQL = PostgreSQL.Open(dsn)
+        if (!PostgreSQL.IsOpen(db)) {
+            Console.WriteLine("cannot open the database: " + PostgreSQL.LastError(db))
+            return
+        }
+        if (!PgStore.Init(db)) {
+            Console.WriteLine("cannot create the table: " + PostgreSQL.LastError(db))
+            return
+        }
+        let pg: PgStore = new PgStore(PostgreSQL.OpenPool(dsn, 8))
+        let cpo: OcpiCpo = OcpiCpo.New(Program.EnvOr("OCPI_COUNTRY", "FR"), Program.EnvOr("OCPI_PARTY", "AMA"), "Amalgame CPO", url)
+        cpo.WithStore(pg.Store())
+        let n: int = cpo.LoadParties()
+        Console.WriteLine("parties loaded: " + String_FromInt(n))
+        let tokenA: string = Env_Get("OCPI_TOKEN_A")
+        // token A only until a first party is registered (it would be valid
+        // again at every restart otherwise)
+        if (tokenA != "" && n == 0) { cpo.AllowTokenA(tokenA, "eMSP") }
+        if (cpo.Store.All("locations").Total == 0) {
+            let err: string = cpo.PutLocation(Program.DemoLocation())
+            if (err != "") { Console.WriteLine("demo location: " + err) }
+        }
+        cpo.WithCommandHandler((c: OcpiCommand) => {
+            Console.WriteLine("command " + c.Type + " from " + c.Party.CountryCode + "/" + c.Party.PartyId)
+            return "REJECTED"
+        })
+        Console.WriteLine("OCPI CPO on " + url)
+        cpo.Serve(port)
+    }
+}

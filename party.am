@@ -1,0 +1,136 @@
+// amalgame-ev-ocpi — a party the CPO talks to (an eMSP, a hub...).
+//
+// Credentials tokens, from the CPO's side:
+//
+//   IncomingToken  the token the party sends us. Before registration it
+//                  is the token A we gave it out of band; after, the
+//                  token C we generated for it (or token B, when we
+//                  started the registration).
+//   OutgoingToken  the token we send the party: its token B (it started
+//                  the registration) or its token C (we started).
+//
+// Endpoints are the party's, for the version agreed at registration.
+
+namespace Amalgame.Ev.Ocpi
+
+import Amalgame.Formats.Json
+
+public class OcpiParty {
+    public IncomingToken: string
+    public OutgoingToken: string
+    public Registered:    bool
+    public Version:       string
+    public VersionsUrl:   string
+    public Endpoints:     JsonValue    // list of Endpoint objects
+    public Roles:         JsonValue    // list of CredentialsRole objects (2.1.1: built from the flat form)
+    public CountryCode:   string       // of the first role
+    public PartyId:       string
+    public Name:          string
+
+    public OcpiParty() {
+        this.IncomingToken = ""
+        this.OutgoingToken = ""
+        this.Registered = false
+        this.Version = ""
+        this.VersionsUrl = ""
+        this.Endpoints = OcpiJson.NewArray()
+        this.Roles = OcpiJson.NewArray()
+        this.CountryCode = ""
+        this.PartyId = ""
+        this.Name = ""
+    }
+
+    // A party allowed to start a registration with token A.
+    public static OcpiParty WithTokenA(string tokenA, string name) {
+        let p = new OcpiParty()
+        p.IncomingToken = tokenA
+        p.Name = name
+        return p
+    }
+
+    public string Key() { return this.IncomingToken }
+
+    public bool HasRole(string role) {
+        let n: int = this.Roles.Length()
+        for i in 0..n {
+            if (OcpiJson.Str(this.Roles.At(i), "role") == role) { return true }
+        }
+        return false
+    }
+
+    // URL of module `module` for the interface role `role` ("SENDER" or
+    // "RECEIVER"; 2.1.1 endpoints have no role), "" when the party has
+    // no such endpoint.
+    public string EndpointUrl(string module, string role) {
+        let n: int = this.Endpoints.Length()
+        for i in 0..n {
+            let e: JsonValue = this.Endpoints.At(i)
+            if (OcpiJson.Str(e, "identifier") == module) {
+                let r: string = OcpiJson.Str(e, "role")
+                if (String_Length(r) == 0 || r == role) {
+                    return OcpiJson.Str(e, "url")
+                }
+            }
+        }
+        return ""
+    }
+
+    // Country code and party id of the roles (the 2.2 credentials can
+    // carry several).
+    public void TakeRoles(JsonValue roles) {
+        this.Roles = roles
+        if (roles.Length() > 0) {
+            let r: JsonValue = roles.At(0)
+            this.CountryCode = OcpiJson.Str(r, "country_code")
+            this.PartyId = OcpiJson.Str(r, "party_id")
+            let bd: JsonValue = r.Get("business_details")
+            if (bd.IsObject() && bd.Has("name")) { this.Name = OcpiJson.Str(bd, "name") }
+        }
+    }
+
+    public bool Is(string countryCode, string partyId) {
+        let n: int = this.Roles.Length()
+        for i in 0..n {
+            let r: JsonValue = this.Roles.At(i)
+            if (String_ToUpper(OcpiJson.Str(r, "country_code")) == String_ToUpper(countryCode)
+                && String_ToUpper(OcpiJson.Str(r, "party_id")) == String_ToUpper(partyId)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public string ToJson() {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "incoming_token", this.IncomingToken)
+        OcpiJson.PutStr(o, "outgoing_token", this.OutgoingToken)
+        OcpiJson.PutBool(o, "registered", this.Registered)
+        OcpiJson.PutStr(o, "version", this.Version)
+        OcpiJson.PutStr(o, "versions_url", this.VersionsUrl)
+        OcpiJson.Put(o, "endpoints", this.Endpoints)
+        OcpiJson.Put(o, "roles", this.Roles)
+        OcpiJson.PutStr(o, "country_code", this.CountryCode)
+        OcpiJson.PutStr(o, "party_id", this.PartyId)
+        OcpiJson.PutStr(o, "name", this.Name)
+        return Json.Encode(o)
+    }
+
+    public static OcpiParty FromJson(string text) {
+        let p = new OcpiParty()
+        let o: JsonValue = OcpiJson.Parse(text)
+        if (o == null) { return p }
+        p.IncomingToken = OcpiJson.Str(o, "incoming_token")
+        p.OutgoingToken = OcpiJson.Str(o, "outgoing_token")
+        p.Registered = OcpiJson.Bool(o, "registered")
+        p.Version = OcpiJson.Str(o, "version")
+        p.VersionsUrl = OcpiJson.Str(o, "versions_url")
+        let e: JsonValue = o.Get("endpoints")
+        if (e.IsArray()) { p.Endpoints = e }
+        let r: JsonValue = o.Get("roles")
+        if (r.IsArray()) { p.Roles = r }
+        p.CountryCode = OcpiJson.Str(o, "country_code")
+        p.PartyId = OcpiJson.Str(o, "party_id")
+        p.Name = OcpiJson.Str(o, "name")
+        return p
+    }
+}

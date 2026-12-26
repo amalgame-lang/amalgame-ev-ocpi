@@ -1,0 +1,344 @@
+// Example: an OCPP CSMS (amalgame-ev-ocpp) that is also an OCPI CPO.
+//
+//   OCPP_PORT=9000 OCPI_PORT=8080 OCPI_URL=http://cpo.example.com:8080/ocpi \
+//   OCPI_TOKEN_A=<token given to an eMSP> ./bridge
+//
+// Stations connect to ws://host:OCPP_PORT/ocpp/<station id> (1.6, 2.0.1,
+// 2.1, security profile 0 here: put TLS / passwords in front for real
+// use). What the stations say feeds OCPI:
+//
+//   station                       OCPI
+//   StatusNotification            Location "LOC-<station>", EVSE
+//                                 "<station>-<evse>": created, then its
+//                                 status (PATCH to the eMSPs)
+//   StartTransaction /            Session ACTIVE, id "<station>-<tx>",
+//   TransactionEvent Started      cdr_token from the eMSP's token
+//   MeterValues / Updated         Session kwh
+//   StopTransaction / Ended       Session COMPLETED + CDR
+//   Authorize                     Accepted when an eMSP pushed the token
+//                                 (Tokens module) and it is valid
+//
+// and OCPI commands become OCPP calls: START_SESSION ->
+// RemoteStartTransaction / RequestStartTransaction, STOP_SESSION ->
+// RemoteStopTransaction / RequestStopTransaction, UNLOCK_CONNECTOR ->
+// UnlockConnector; the station's answer is the command's asynchronous
+// result. RESERVE_NOW and CANCEL_RESERVATION answer NOT_SUPPORTED here.
+//
+// Threads: the CSMS runs its fibers on the main thread, the OCPI server
+// runs on its own threads. They meet through the OCPI store (locked) and
+// a command queue the CSMS drains every 50 ms on a fiber: OCPP calls are
+// only made from the fiber side. Real-time authorization (a blocking HTTP
+// call to the eMSP) is not used on the fiber side, so that a slow eMSP
+// never stalls the stations: tokens must be pushed or pulled beforehand.
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Async
+import Amalgame.Threading
+import Amalgame.Ev.Ocpp
+import Amalgame.Ev.Ocpi
+
+public class Bridge {
+    public Cpo:      OcpiCpo
+    public Csms:     Csms
+    public Tokens:   Map<string, OcpiToken>     // by uid, pushed / pulled from eMSPs
+    public Queue:    List<OcpiCommand>          // OCPI commands for the fiber side
+    public TxStart:  Map<string, string>        // session id -> start date-time
+    public TxToken:  Map<string, string>        // session id -> token uid
+
+    public Bridge(OcpiCpo cpo, Csms csms) {
+        this.Cpo = cpo
+        this.Csms = csms
+        this.Tokens = new Map<string, OcpiToken>()
+        this.Queue = new List<OcpiCommand>()
+        this.TxStart = new Map<string, string>()
+        this.TxToken = new Map<string, string>()
+    }
+
+    // ── tokens (OCPI thread writes, fiber side reads) ──
+    public void TokenSeen(OcpiToken t) {
+        Ocpi.Lock()
+        this.Tokens.Set(t.Uid(), t)
+        Ocpi.Unlock()
+    }
+
+    public OcpiToken TokenOf(string uid) {
+        var t: OcpiToken = null
+        Ocpi.Lock()
+        if (this.Tokens.Has(uid)) { t = this.Tokens.Get(uid) }
+        Ocpi.Unlock()
+        return t
+    }
+
+    public OcpiCdrToken CdrToken(string uid) {
+        let c = new OcpiCdrToken()
+        let t: OcpiToken = this.TokenOf(uid)
+        if (t == null) {
+            c.SetCountryCode(this.Cpo.CountryCode).SetPartyId(this.Cpo.PartyId).SetUid(uid).SetType("RFID").SetContractId(uid)
+        } else {
+            c.SetCountryCode(t.CountryCode()).SetPartyId(t.PartyId()).SetUid(uid).SetType(t.Type()).SetContractId(t.ContractId())
+        }
+        return c
+    }
+
+    // ── locations ─────────────────────────────────────
+    public static string LocId(string station) { return "LOC-" + station }
+    public static string EvseUid(string station, int evse) { return station + "-" + String_FromInt(evse) }
+
+    public static string OcpiStatus(string s) {
+        if (s == "Available") { return "AVAILABLE" }
+        if (s == "Reserved") { return "RESERVED" }
+        if (s == "Unavailable") { return "INOPERATIVE" }
+        if (s == "Faulted") { return "OUTOFORDER" }
+        // 1.6 Preparing / Charging / SuspendedEV / SuspendedEVSE / Finishing, 2.x Occupied
+        return "CHARGING"
+    }
+
+    public void EvseStatus(string station, int evse, string status) {
+        let locId: string = Bridge.LocId(station)
+        let uid: string = Bridge.EvseUid(station, evse)
+        let now: string = Ocpi.Now()
+        var loc: JsonValue = this.Cpo.locationJson(locId)
+        if (loc != null && this.Cpo.EvseStatus(locId, uid) != "") {
+            this.Cpo.SetEvseStatus(locId, uid, status)
+            return
+        }
+        if (loc == null) {
+            let g = new OcpiGeoLocation()
+            g.SetLatitude("48.856").SetLongitude("2.352")
+            let l = new OcpiLocation()
+            l.SetId(locId).SetPublish(true).SetName("Station " + station).SetAddress("unknown").SetCity("unknown")
+            l.SetCountry("FRA").SetCoordinates(g).SetTimeZone("Europe/Paris")
+            loc = l.Raw
+        }
+        let c = new OcpiConnector()
+        c.SetId("1").SetStandard("IEC_62196_T2").SetFormat("SOCKET").SetPowerType("AC_3_PHASE")
+        c.SetMaxVoltage(230).SetMaxAmperage(32).SetLastUpdated(now)
+        let e = new OcpiEVSE()
+        e.SetUid(uid).SetStatus(status).AddCapabilities("REMOTE_START_STOP_CAPABLE").AddConnectors(c).SetLastUpdated(now)
+        OcpiJson.Add(loc, "evses", e.Raw)
+        OcpiJson.PutStr(loc, "last_updated", now)
+        let err: string = this.Cpo.PutLocation(loc)
+        if (err != "") { Console.WriteLine("location: " + err) }
+    }
+
+    // ── sessions / CDRs ───────────────────────────────
+    public void SessionUpdate(string station, int evse, string tx, string uid, float kwh, string status) {
+        let id: string = station + "-" + tx
+        let now: string = Ocpi.Now()
+        var tokUid: string = uid
+        Ocpi.Lock()
+        if (!this.TxStart.Has(id)) { this.TxStart.Set(id, now) }
+        if (tokUid == "" && this.TxToken.Has(id)) { tokUid = this.TxToken.Get(id) }
+        if (tokUid != "") { this.TxToken.Set(id, tokUid) }
+        let start: string = this.TxStart.Get(id)
+        Ocpi.Unlock()
+        let cost = new OcpiPrice()
+        cost.SetExclVat(kwh * 0.25).SetInclVat(kwh * 0.30)
+        let s = new OcpiSession()
+        s.SetId(id).SetStartDateTime(start).SetKwh(kwh).SetCdrToken(this.CdrToken(tokUid)).SetAuthMethod("WHITELIST")
+        s.SetLocationId(Bridge.LocId(station)).SetEvseUid(Bridge.EvseUid(station, evse)).SetConnectorId("1")
+        s.SetCurrency("EUR").SetStatus(status).SetTotalCost(cost).SetLastUpdated(now)
+        if (status == "COMPLETED") { s.SetEndDateTime(now) }
+        let err: string = this.Cpo.PutSession(s.Raw)
+        if (err != "") { Console.WriteLine("session: " + err) }
+        if (status == "COMPLETED") { this.Cdr(s, station, evse) }
+    }
+
+    public void Cdr(OcpiSession s, string station, int evse) {
+        let now: string = Ocpi.Now()
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let cl = new OcpiCdrLocation()
+        cl.SetId(Bridge.LocId(station)).SetAddress("unknown").SetCity("unknown").SetCountry("FRA").SetCoordinates(g)
+        cl.SetEvseUid(Bridge.EvseUid(station, evse)).SetEvseId(Bridge.EvseUid(station, evse)).SetConnectorId("1")
+        cl.SetConnectorStandard("IEC_62196_T2").SetConnectorFormat("SOCKET").SetConnectorPowerType("AC_3_PHASE")
+        let d = new OcpiCdrDimension()
+        d.SetType("ENERGY").SetVolume(s.Kwh())
+        let p = new OcpiChargingPeriod()
+        p.SetStartDateTime(s.StartDateTime()).AddDimensions(d)
+        let start: int = Ocpi.ParseTime(s.StartDateTime())
+        let hours: float = OcpiJson.IntToFloat(Ocpi.ParseTime(now) - start) / 3600.0
+        let c = new OcpiCDR()
+        c.SetId("CDR-" + s.Id()).SetStartDateTime(s.StartDateTime()).SetEndDateTime(now).SetSessionId(s.Id())
+        c.SetCdrToken(s.CdrToken()).SetAuthMethod("WHITELIST").SetCdrLocation(cl).SetCurrency("EUR")
+        c.AddChargingPeriods(p).SetTotalCost(s.TotalCost()).SetTotalEnergy(s.Kwh()).SetTotalTime(hours).SetLastUpdated(now)
+        let err: string = this.Cpo.PutCdr(c.Raw)
+        if (err != "") { Console.WriteLine("cdr: " + err) }
+    }
+
+    public static float EnergyKwh(JsonValue meterValues) {
+        // last sampled value of the last meter value, Wh -> kWh
+        let n: int = meterValues.Length()
+        if (n == 0) { return 0.0 }
+        let sv: JsonValue = meterValues.At(n - 1).Get("sampledValue")
+        let m: int = sv.Length()
+        if (m == 0) { return 0.0 }
+        let v: JsonValue = sv.At(m - 1).Get("value")
+        if (v.IsString()) { return String_ToFloat(v.AsString()) / 1000.0 }
+        return OcppJson.AsNum(v) / 1000.0
+    }
+
+    // ── commands: OCPI thread queues, fiber side runs ──
+    public string Command(OcpiCommand c) {
+        if (c.Type != "START_SESSION" && c.Type != "STOP_SESSION" && c.Type != "UNLOCK_CONNECTOR") { return "NOT_SUPPORTED" }
+        Ocpi.Lock()
+        this.Queue.Add(c)
+        Ocpi.Unlock()
+        return "ACCEPTED"
+    }
+
+    public static string StationOfLoc(string locId) { return String_Substring(locId, 4, -1) }
+
+    public static int EvseOf(string uid) {
+        let i: int = String_LastIndexOf(uid, "-")
+        if (i < 0) { return 0 }
+        return String_ToInt(String_Substring(uid, i + 1, -1))
+    }
+
+    public void Drain() {
+        Ocpi.Lock()
+        let jobs: List<OcpiCommand> = this.Queue
+        this.Queue = new List<OcpiCommand>()
+        Ocpi.Unlock()
+        let n: int = jobs.Count()
+        for i in 0..n {
+            this.Run(jobs.Get(i))
+        }
+    }
+
+    public void Run(OcpiCommand c) {
+        var stationId: string = ""
+        if (c.Type == "STOP_SESSION") {
+            let sid: string = c.SessionId()
+            let dash: int = String_LastIndexOf(sid, "-")
+            if (dash > 0) { stationId = String_Substring(sid, 0, dash) }
+        } else {
+            stationId = Bridge.StationOfLoc(c.LocationId())
+        }
+        let st: Station = this.Csms.Find(stationId)
+        if (st == null) {
+            this.Cpo.CompleteCommand(c, "FAILED", "station " + stationId + " is not connected")
+            return
+        }
+        var r: OcppResult = null
+        if (c.Type == "START_SESSION") {
+            r = st.RemoteStart(c.Token().Uid(), Bridge.EvseOf(c.EvseUid()))
+        }
+        if (c.Type == "STOP_SESSION") {
+            let sid: string = c.SessionId()
+            r = st.RemoteStop(String_Substring(sid, String_LastIndexOf(sid, "-") + 1, -1))
+        }
+        if (c.Type == "UNLOCK_CONNECTOR") {
+            r = st.UnlockConnector(Bridge.EvseOf(c.EvseUid()), 1)
+        }
+        if (r != null && r.Ok && (r.Status() == "Accepted" || r.Status() == "Unlocked")) {
+            this.Cpo.CompleteCommand(c, "ACCEPTED", "")
+        } else {
+            var why: string = "no answer"
+            if (r != null) {
+                why = r.Status()
+                if (!r.Ok) { why = r.ErrorCode }
+            }
+            this.Cpo.CompleteCommand(c, "REJECTED", "station answered " + why)
+        }
+    }
+}
+
+public class Program {
+    public static string EnvOr(string k, string d) {
+        let v: string = Env_Get(k)
+        if (v == "") { return d }
+        return v
+    }
+
+    public static void Main(string[] args) {
+        let ocppPort: int = String_ToInt(Program.EnvOr("OCPP_PORT", "9000"))
+        let ocpiPort: int = String_ToInt(Program.EnvOr("OCPI_PORT", "8080"))
+        let url: string = Program.EnvOr("OCPI_URL", "http://127.0.0.1:" + String_FromInt(ocpiPort) + "/ocpi")
+        let cpo: OcpiCpo = OcpiCpo.New(Program.EnvOr("OCPI_COUNTRY", "FR"), Program.EnvOr("OCPI_PARTY", "AMA"), "Amalgame CPO", url)
+        let tokenA: string = Env_Get("OCPI_TOKEN_A")
+        if (tokenA != "") { cpo.AllowTokenA(tokenA, "eMSP") }
+        let csms: Csms = Csms.New(ocppPort).WithSecurityProfile(0).WithHeartbeatInterval(300)
+        let b: Bridge = new Bridge(cpo, csms)
+        cpo.WithTokenHandler((t: OcpiToken) => {
+            b.TokenSeen(t)
+            return 0
+        })
+        cpo.WithCommandHandler((c: OcpiCommand) => { return b.Command(c) })
+
+        csms.On("StatusNotification", (req: OcppRequest) => {
+            let p: JsonValue = req.Payload
+            if (req.Is16()) {
+                let con: int = OcppJson.Int(p, "connectorId")
+                if (con > 0) { b.EvseStatus(req.StationId, con, Bridge.OcpiStatus(OcppJson.Str(p, "status"))) }
+            } else {
+                b.EvseStatus(req.StationId, OcppJson.Int(p, "evseId"), Bridge.OcpiStatus(OcppJson.Str(p, "connectorStatus")))
+            }
+            return csms.DefaultResponse(req)
+        })
+        csms.On("Authorize", (req: OcppRequest) => {
+            var uid: string = OcppJson.Str(req.Payload, "idTag")
+            if (!req.Is16()) { uid = OcppJson.Str(OcppJson.Obj(req.Payload, "idToken"), "idToken") }
+            let t: OcpiToken = b.TokenOf(uid)
+            var status: string = "Invalid"
+            if (t != null) {
+                if (t.Valid()) { status = "Accepted" } else { status = "Blocked" }
+            }
+            let resp = OcppJson.NewObject()
+            if (req.Is16()) {
+                OcppJson.Put(resp, "idTagInfo", OcppJson.Obj1("status", Json.OfString(status)))
+            } else {
+                OcppJson.Put(resp, "idTokenInfo", OcppJson.Obj1("status", Json.OfString(status)))
+            }
+            return resp
+        })
+        csms.On("StartTransaction", (req: OcppRequest) => {
+            let resp: JsonValue = csms.DefaultResponse(req)
+            let tx: string = String_FromInt(OcppJson.Int(resp, "transactionId"))
+            b.SessionUpdate(req.StationId, OcppJson.Int(req.Payload, "connectorId"), tx, OcppJson.Str(req.Payload, "idTag"), 0.0, "ACTIVE")
+            return resp
+        })
+        csms.On("MeterValues", (req: OcppRequest) => {
+            if (req.Is16() && req.Payload.Has("transactionId")) {
+                b.SessionUpdate(req.StationId, OcppJson.Int(req.Payload, "connectorId"), String_FromInt(OcppJson.Int(req.Payload, "transactionId")),
+                    "", Bridge.EnergyKwh(req.Payload.Get("meterValue")), "ACTIVE")
+            }
+            return csms.DefaultResponse(req)
+        })
+        csms.On("StopTransaction", (req: OcppRequest) => {
+            let tx: string = String_FromInt(OcppJson.Int(req.Payload, "transactionId"))
+            let wh: float = OcppJson.IntToFloat(OcppJson.Int(req.Payload, "meterStop"))
+            b.SessionUpdate(req.StationId, 1, tx, OcppJson.Str(req.Payload, "idTag"), wh / 1000.0, "COMPLETED")
+            return csms.DefaultResponse(req)
+        })
+        csms.On("TransactionEvent", (req: OcppRequest) => {
+            let p: JsonValue = req.Payload
+            let tx: string = OcppJson.Str(OcppJson.Obj(p, "transactionInfo"), "transactionId")
+            let ev: string = OcppJson.Str(p, "eventType")
+            var evse: int = OcppJson.Int(OcppJson.Obj(p, "evse"), "id")
+            if (evse == 0) { evse = 1 }
+            var status: string = "ACTIVE"
+            if (ev == "Ended") { status = "COMPLETED" }
+            b.SessionUpdate(req.StationId, evse, tx, OcppJson.Str(OcppJson.Obj(p, "idToken"), "idToken"),
+                Bridge.EnergyKwh(p.Get("meterValue")), status)
+            return csms.DefaultResponse(req)
+        })
+        csms.Every(50, (x: int) => {
+            b.Drain()
+            return 0
+        })
+
+        // OCPI on its own threads, the CSMS fibers on this one
+        let ocpi = (x: int) => {
+            cpo.Serve(ocpiPort)
+            return 0
+        }
+        Threading.ThreadSpawn(ocpi, 0)
+        Console.WriteLine("OCPP on " + String_FromInt(ocppPort) + ", OCPI on " + url)
+        let rc: int = csms.Serve()
+        Console.WriteLine("bridge stopped rc=" + String_FromInt(rc))
+    }
+}

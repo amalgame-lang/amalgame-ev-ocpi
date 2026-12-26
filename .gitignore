@@ -1,0 +1,4 @@
+spec-src/
+build/
+*.o
+*.a

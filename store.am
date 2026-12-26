@@ -1,0 +1,194 @@
+// amalgame-ev-ocpi — storage interface.
+//
+// The server keeps OCPI objects as JSON documents, by kind and key:
+//
+//   kind        key                                  body
+//   locations   location id                          Location (2.2.1 / 2.3.0 shape)
+//   sessions    session id                           Session
+//   cdrs        CDR id                               CDR
+//   tariffs     tariff id                            Tariff
+//   tokens      country/party/uid/type               Token (received from eMSPs)
+//   parties     the token the party calls us with     OcpiParty.ToJson()
+//
+// A store is four closures (put, get, delete, list), so any database
+// fits: OcpiStore.Memory() keeps everything in memory (lost on
+// restart); examples/pg-store has a PostgreSQL store. Every closure may
+// be called from several threads at once.
+//
+// List returns the documents of a kind whose last_updated is in
+// [date_from, date_to) (-1: no bound), skipping `offset`, at most
+// `limit`, in a stable order (insertion order for the memory store),
+// with the total count of matching documents (X-Total-Count).
+
+namespace Amalgame.Ev.Ocpi
+
+public class OcpiDoc {
+    public Kind:        string
+    public Key:         string
+    public Body:        string
+    public LastUpdated: int      // seconds since the epoch
+
+    public OcpiDoc() {
+        this.Kind = ""
+        this.Key = ""
+        this.Body = ""
+        this.LastUpdated = 0
+    }
+
+    public static OcpiDoc Of(string kind, string key, string body, int lastUpdated) {
+        let d = new OcpiDoc()
+        d.Kind = kind
+        d.Key = key
+        d.Body = body
+        d.LastUpdated = lastUpdated
+        return d
+    }
+}
+
+public class OcpiQuery {
+    public Kind:     string
+    public DateFrom: int       // -1: none
+    public DateTo:   int       // -1: none
+    public Offset:   int
+    public Limit:    int
+
+    public OcpiQuery() {
+        this.Kind = ""
+        this.DateFrom = -1
+        this.DateTo = -1
+        this.Offset = 0
+        this.Limit = 100
+    }
+
+    public bool Matches(int lastUpdated) {
+        if (this.DateFrom >= 0 && lastUpdated < this.DateFrom) { return false }
+        if (this.DateTo >= 0 && lastUpdated >= this.DateTo) { return false }
+        return true
+    }
+}
+
+public class OcpiPage {
+    public Items: List<string>     // document bodies
+    public Total: int
+
+    public OcpiPage() {
+        this.Items = new List<string>()
+        this.Total = 0
+    }
+}
+
+public class OcpiStore {
+    public PutFn:    Closure<OcpiDoc, int>
+    public GetFn:    Closure<OcpiDoc, OcpiDoc>       // key in, document or null out
+    public DeleteFn: Closure<OcpiDoc, int>
+    public ListFn:   Closure<OcpiQuery, OcpiPage>
+
+    public OcpiStore() {
+        this.PutFn = null
+        this.GetFn = null
+        this.DeleteFn = null
+        this.ListFn = null
+    }
+
+    public static OcpiStore Of(Closure<OcpiDoc, int> put, Closure<OcpiDoc, OcpiDoc> get,
+                               Closure<OcpiDoc, int> del, Closure<OcpiQuery, OcpiPage> list) {
+        let s = new OcpiStore()
+        s.PutFn = put
+        s.GetFn = get
+        s.DeleteFn = del
+        s.ListFn = list
+        return s
+    }
+
+    public void Put(string kind, string key, string body, int lastUpdated) {
+        let f: Closure<OcpiDoc, int> = this.PutFn
+        f(OcpiDoc.Of(kind, key, body, lastUpdated))
+    }
+
+    // The body, "" when there is no such document.
+    public string Get(string kind, string key) {
+        let f: Closure<OcpiDoc, OcpiDoc> = this.GetFn
+        let d: OcpiDoc = f(OcpiDoc.Of(kind, key, "", 0))
+        if (d == null) { return "" }
+        return d.Body
+    }
+
+    public void Delete(string kind, string key) {
+        let f: Closure<OcpiDoc, int> = this.DeleteFn
+        f(OcpiDoc.Of(kind, key, "", 0))
+    }
+
+    public OcpiPage List(OcpiQuery q) {
+        let f: Closure<OcpiQuery, OcpiPage> = this.ListFn
+        return f(q)
+    }
+
+    public OcpiPage All(string kind) {
+        let q = new OcpiQuery()
+        q.Kind = kind
+        q.Limit = 1000000000
+        return this.List(q)
+    }
+
+    // ── in-memory store ───────────────────────────────
+    public static OcpiStore Memory() {
+        let docs = new Map<string, OcpiDoc>()
+        let order = new Map<string, List<string>>()
+        let put = (d: OcpiDoc) => {
+            let k: string = d.Kind + "\n" + d.Key
+            Ocpi.Lock()
+            if (!docs.Has(k)) {
+                if (!order.Has(d.Kind)) { order.Set(d.Kind, new List<string>()) }
+                let l: List<string> = order.Get(d.Kind)
+                l.Add(d.Key)
+            }
+            docs.Set(k, d)
+            Ocpi.Unlock()
+            return 0
+        }
+        let get = (d: OcpiDoc) => {
+            let k: string = d.Kind + "\n" + d.Key
+            var r: OcpiDoc = null
+            Ocpi.Lock()
+            if (docs.Has(k)) { r = docs.Get(k) }
+            Ocpi.Unlock()
+            return r
+        }
+        let del = (d: OcpiDoc) => {
+            let k: string = d.Kind + "\n" + d.Key
+            Ocpi.Lock()
+            if (docs.Has(k)) {
+                docs.Remove(k)
+                let l: List<string> = order.Get(d.Kind)
+                let n: int = l.Count()
+                var at: int = -1
+                for i in 0..n {
+                    if (at < 0 && l.Get(i) == d.Key) { at = i }
+                }
+                if (at >= 0) { l.RemoveAt(at) }
+            }
+            Ocpi.Unlock()
+            return 0
+        }
+        let list = (q: OcpiQuery) => {
+            let page = new OcpiPage()
+            Ocpi.Lock()
+            if (order.Has(q.Kind)) {
+                let l: List<string> = order.Get(q.Kind)
+                let n: int = l.Count()
+                for i in 0..n {
+                    let d: OcpiDoc = docs.Get(q.Kind + "\n" + l.Get(i))
+                    if (q.Matches(d.LastUpdated)) {
+                        if (page.Total >= q.Offset && page.Items.Count() < q.Limit) {
+                            page.Items.Add(d.Body)
+                        }
+                        page.Total = page.Total + 1
+                    }
+                }
+            }
+            Ocpi.Unlock()
+            return page
+        }
+        return OcpiStore.Of(put, get, del, list)
+    }
+}

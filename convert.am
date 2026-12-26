@@ -1,0 +1,268 @@
+// amalgame-ev-ocpi — OCPI 2.1.1 conversions.
+//
+// Objects are kept in the 2.2.1 / 2.3.0 shape. A 2.1.1 party gets them
+// converted (Down) and sends 2.1.1 objects converted on receipt (Up).
+// Differences handled:
+//
+//   Connector   max_voltage / max_amperage / tariff_ids
+//               <-> voltage / amperage / tariff_id
+//   Location    2.1.1 requires `type` (LocationType); taken from
+//               parking_type, UNKNOWN when absent; postal_code (required
+//               in 2.1.1) is "" when absent
+//   Session     start_date_time / end_date_time <-> start_datetime /
+//               end_datetime; cdr_token <-> auth_id (the contract id);
+//               location_id + evse_uid + connector_id <-> a Location
+//               holding that EVSE and connector; total_cost Price
+//               <-> a number (excl. VAT)
+//   CDR         end_date_time <-> stop_date_time; cdr_token <-> auth_id;
+//               cdr_location <-> location; the *_cost Prices <-> numbers
+//   Token       contract_id <-> auth_id; country_code / party_id added
+//               on receipt (the sending party's)
+//   Credentials roles[] <-> flat business_details / party_id /
+//               country_code
+//   Commands    the Token of START_SESSION / RESERVE_NOW; the integer
+//               reservation_id; results are a CommandResponse
+//
+// Fields 2.1.1 does not define are then dropped by
+// OcpiValidator.Project("2.1.1", ...).
+
+namespace Amalgame.Ev.Ocpi
+
+import Amalgame.Formats.Json
+
+public class Ocpi211 {
+    public Ocpi211() {}
+
+    // ── Locations ─────────────────────────────────────
+    public static JsonValue ConnectorDown(JsonValue c) {
+        let o: JsonValue = OcpiJson.Clone(c)
+        OcpiJson.Rename(o, "max_voltage", "voltage")
+        OcpiJson.Rename(o, "max_amperage", "amperage")
+        if (o.Has("tariff_ids")) {
+            let ids: JsonValue = o.Get("tariff_ids")
+            if (ids.IsArray() && ids.Length() > 0) {
+                OcpiJson.Put(o, "tariff_id", ids.At(0))
+            }
+            OcpiJson.Remove(o, "tariff_ids")
+        }
+        return OcpiValidator.Project("2.1.1", "Connector", o)
+    }
+
+    public static JsonValue EvseDown(JsonValue e) {
+        let o: JsonValue = OcpiJson.Clone(e)
+        let cs: JsonValue = o.Get("connectors")
+        if (cs.IsArray()) {
+            let arr = OcpiJson.NewArray()
+            let n: int = cs.Length()
+            for i in 0..n {
+                arr.AppendItem(Ocpi211.ConnectorDown(cs.At(i)))
+            }
+            OcpiJson.Put(o, "connectors", arr)
+        }
+        return OcpiValidator.Project("2.1.1", "EVSE", o)
+    }
+
+    public static string LocationTypeOf(string parkingType) {
+        if (parkingType == "ON_STREET" || parkingType == "PARKING_GARAGE"
+            || parkingType == "UNDERGROUND_GARAGE" || parkingType == "PARKING_LOT") {
+            return parkingType
+        }
+        if (String_Length(parkingType) == 0) { return "UNKNOWN" }
+        return "OTHER"
+    }
+
+    public static JsonValue LocationDown(JsonValue l) {
+        let o: JsonValue = OcpiJson.Clone(l)
+        if (!o.Has("type")) {
+            OcpiJson.PutStr(o, "type", Ocpi211.LocationTypeOf(OcpiJson.Str(o, "parking_type")))
+        }
+        // required in 2.1.1, optional since 2.2
+        if (!o.Has("postal_code")) { OcpiJson.PutStr(o, "postal_code", "") }
+        let es: JsonValue = o.Get("evses")
+        if (es.IsArray()) {
+            let arr = OcpiJson.NewArray()
+            let n: int = es.Length()
+            for i in 0..n {
+                arr.AppendItem(Ocpi211.EvseDown(es.At(i)))
+            }
+            OcpiJson.Put(o, "evses", arr)
+        }
+        return OcpiValidator.Project("2.1.1", "Location", o)
+    }
+
+    // The location of `loc` reduced to one EVSE and one connector, as a
+    // 2.1.1 Session or CDR carries it.
+    public static JsonValue LocationFor(JsonValue loc, string evseUid, string connectorId) {
+        if (loc == null || !loc.IsObject()) { return null }
+        let o: JsonValue = OcpiJson.Clone(loc)
+        let keep = OcpiJson.NewArray()
+        let es: JsonValue = o.Get("evses")
+        let n: int = es.Length()
+        for i in 0..n {
+            let e: JsonValue = es.At(i)
+            if (OcpiJson.Str(e, "uid") == evseUid) {
+                let cs: JsonValue = e.Get("connectors")
+                let ck = OcpiJson.NewArray()
+                let m: int = cs.Length()
+                for j in 0..m {
+                    if (OcpiJson.Str(cs.At(j), "id") == connectorId) { ck.AppendItem(cs.At(j)) }
+                }
+                OcpiJson.Put(e, "connectors", ck)
+                keep.AppendItem(e)
+            }
+        }
+        OcpiJson.Put(o, "evses", keep)
+        return Ocpi211.LocationDown(o)
+    }
+
+    // ── Sessions / CDRs ───────────────────────────────
+    public static float PriceNumber(JsonValue p) {
+        if (p == null) { return 0.0 }
+        if (p.IsNumber()) { return OcpiJson.AsNum(p) }
+        return OcpiJson.Num(p, "excl_vat")
+    }
+
+    public static JsonValue SessionDown(JsonValue s, JsonValue loc) {
+        let o: JsonValue = OcpiJson.Clone(s)
+        OcpiJson.Rename(o, "start_date_time", "start_datetime")
+        OcpiJson.Rename(o, "end_date_time", "end_datetime")
+        let tok: JsonValue = o.Get("cdr_token")
+        if (tok.IsObject()) {
+            OcpiJson.PutStr(o, "auth_id", OcpiJson.Str(tok, "contract_id"))
+        }
+        if (o.Has("total_cost")) {
+            OcpiJson.PutNum(o, "total_cost", Ocpi211.PriceNumber(o.Get("total_cost")))
+        }
+        let l: JsonValue = Ocpi211.LocationFor(loc, OcpiJson.Str(s, "evse_uid"), OcpiJson.Str(s, "connector_id"))
+        if (l != null) { OcpiJson.Put(o, "location", l) }
+        return OcpiValidator.Project("2.1.1", "Session", o)
+    }
+
+    public static JsonValue CdrDown(JsonValue c, JsonValue loc) {
+        let o: JsonValue = OcpiJson.Clone(c)
+        OcpiJson.Rename(o, "end_date_time", "stop_date_time")
+        let tok: JsonValue = o.Get("cdr_token")
+        if (tok.IsObject()) {
+            OcpiJson.PutStr(o, "auth_id", OcpiJson.Str(tok, "contract_id"))
+        }
+        OcpiJson.PutNum(o, "total_cost", Ocpi211.PriceNumber(o.Get("total_cost")))
+        let cl: JsonValue = o.Get("cdr_location")
+        var l: JsonValue = null
+        if (cl.IsObject()) {
+            l = Ocpi211.LocationFor(loc, OcpiJson.Str(cl, "evse_uid"), OcpiJson.Str(cl, "connector_id"))
+            if (l == null) { l = Ocpi211.locationOfCdr(cl, OcpiJson.Str(c, "last_updated")) }
+        }
+        if (l != null) { OcpiJson.Put(o, "location", l) }
+        let ts: JsonValue = o.Get("tariffs")
+        if (ts.IsArray()) {
+            let arr = OcpiJson.NewArray()
+            let n: int = ts.Length()
+            for i in 0..n {
+                arr.AppendItem(OcpiValidator.Project("2.1.1", "Tariff", ts.At(i)))
+            }
+            OcpiJson.Put(o, "tariffs", arr)
+        }
+        return OcpiValidator.Project("2.1.1", "CDR", o)
+    }
+
+    // A 2.1.1 Location built from a CdrLocation when the location
+    // itself is no longer known (voltage / amperage are then 0).
+    public static JsonValue locationOfCdr(JsonValue cl, string lastUpdated) {
+        let l = OcpiJson.NewObject()
+        OcpiJson.PutStr(l, "id", OcpiJson.Str(cl, "id"))
+        OcpiJson.PutStr(l, "type", "UNKNOWN")
+        if (cl.Has("name")) { OcpiJson.PutStr(l, "name", OcpiJson.Str(cl, "name")) }
+        OcpiJson.PutStr(l, "address", OcpiJson.Str(cl, "address"))
+        OcpiJson.PutStr(l, "city", OcpiJson.Str(cl, "city"))
+        OcpiJson.PutStr(l, "postal_code", OcpiJson.Str(cl, "postal_code"))
+        OcpiJson.PutStr(l, "country", OcpiJson.Str(cl, "country"))
+        OcpiJson.Put(l, "coordinates", cl.Get("coordinates"))
+        let c = OcpiJson.NewObject()
+        OcpiJson.PutStr(c, "id", OcpiJson.Str(cl, "connector_id"))
+        OcpiJson.PutStr(c, "standard", OcpiJson.Str(cl, "connector_standard"))
+        OcpiJson.PutStr(c, "format", OcpiJson.Str(cl, "connector_format"))
+        OcpiJson.PutStr(c, "power_type", OcpiJson.Str(cl, "connector_power_type"))
+        OcpiJson.PutInt(c, "voltage", 0)
+        OcpiJson.PutInt(c, "amperage", 0)
+        OcpiJson.PutStr(c, "last_updated", lastUpdated)
+        let e = OcpiJson.NewObject()
+        OcpiJson.PutStr(e, "uid", OcpiJson.Str(cl, "evse_uid"))
+        OcpiJson.PutStr(e, "evse_id", OcpiJson.Str(cl, "evse_id"))
+        OcpiJson.PutStr(e, "status", "UNKNOWN")
+        OcpiJson.Add(e, "connectors", c)
+        OcpiJson.PutStr(e, "last_updated", lastUpdated)
+        OcpiJson.Add(l, "evses", e)
+        OcpiJson.PutStr(l, "last_updated", lastUpdated)
+        return l
+    }
+
+    public static JsonValue TariffDown(JsonValue t) {
+        return OcpiValidator.Project("2.1.1", "Tariff", t)
+    }
+
+    // ── Tokens ────────────────────────────────────────
+    public static JsonValue TokenDown(JsonValue t) {
+        let o: JsonValue = OcpiJson.Clone(t)
+        OcpiJson.PutStr(o, "auth_id", OcpiJson.Str(t, "contract_id"))
+        return OcpiValidator.Project("2.1.1", "Token", o)
+    }
+
+    // A 2.1.1 Token in the current shape; country_code / party_id are
+    // the sending party's (2.1.1 tokens do not carry them).
+    public static JsonValue TokenUp(JsonValue t, string countryCode, string partyId) {
+        let o: JsonValue = OcpiJson.Clone(t)
+        OcpiJson.Rename(o, "auth_id", "contract_id")
+        if (!o.Has("country_code")) { OcpiJson.PutStr(o, "country_code", countryCode) }
+        if (!o.Has("party_id")) { OcpiJson.PutStr(o, "party_id", partyId) }
+        return o
+    }
+
+    // ── Credentials ───────────────────────────────────
+    public static JsonValue CredentialsDown(JsonValue c) {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "token", OcpiJson.Str(c, "token"))
+        OcpiJson.PutStr(o, "url", OcpiJson.Str(c, "url"))
+        let r: JsonValue = OcpiJson.At(c, "roles", 0)
+        OcpiJson.Put(o, "business_details", r.Get("business_details"))
+        OcpiJson.PutStr(o, "party_id", OcpiJson.Str(r, "party_id"))
+        OcpiJson.PutStr(o, "country_code", OcpiJson.Str(r, "country_code"))
+        return o
+    }
+
+    // 2.1.1 does not say which role the party plays: `role` is assumed.
+    public static JsonValue CredentialsUp(JsonValue c, string role) {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "token", OcpiJson.Str(c, "token"))
+        OcpiJson.PutStr(o, "url", OcpiJson.Str(c, "url"))
+        let r = OcpiJson.NewObject()
+        OcpiJson.PutStr(r, "role", role)
+        OcpiJson.Put(r, "business_details", c.Get("business_details"))
+        OcpiJson.PutStr(r, "party_id", OcpiJson.Str(c, "party_id"))
+        OcpiJson.PutStr(r, "country_code", OcpiJson.Str(c, "country_code"))
+        OcpiJson.Add(o, "roles", r)
+        return o
+    }
+
+    // ── Commands ──────────────────────────────────────
+    public static JsonValue CommandUp(string command, JsonValue body, string countryCode, string partyId) {
+        let o: JsonValue = OcpiJson.Clone(body)
+        if (o.Has("token")) {
+            OcpiJson.Put(o, "token", Ocpi211.TokenUp(o.Get("token"), countryCode, partyId))
+        }
+        let rid: JsonValue = o.Get("reservation_id")
+        if (rid.IsInt()) {
+            OcpiJson.PutStr(o, "reservation_id", String_FromInt(rid.AsInt()))
+        }
+        return o
+    }
+
+    // A 2.2 CommandResultType as a 2.1.1 CommandResponseType.
+    public static string ResultDown(string result) {
+        if (result == "ACCEPTED" || result == "NOT_SUPPORTED" || result == "TIMEOUT"
+            || result == "REJECTED" || result == "UNKNOWN_SESSION") {
+            return result
+        }
+        if (result == "CANCELED_RESERVATION") { return "ACCEPTED" }
+        return "REJECTED"
+    }
+}

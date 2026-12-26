@@ -1,0 +1,170 @@
+// Unit tests: helpers, validation, projections, 2.1.1 conversions, the
+// in-memory store, typed objects. No network.
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Ev.Ocpi
+
+// The runner counts the [PASS] / [FAIL] lines.
+public class T {
+    public T() {}
+
+    public static void Check(string name, bool ok) {
+        if (ok) { Console.WriteLine("[PASS] " + name) } else { Console.WriteLine("[FAIL] " + name) }
+    }
+
+    public static JsonValue P(string s) { return OcpiJson.Parse(s) }
+}
+
+public class Program {
+    public static string Loc() {
+        return "{\"country_code\":\"FR\",\"party_id\":\"AMA\",\"id\":\"L1\",\"publish\":true,\"address\":\"1 rue\",\"city\":\"Paris\",\"country\":\"FRA\",\"coordinates\":{\"latitude\":\"48.85\",\"longitude\":\"2.35\"},\"time_zone\":\"Europe/Paris\",\"parking_type\":\"ON_STREET\",\"help_phone\":\"+331\",\"evses\":[{\"uid\":\"E1\",\"status\":\"AVAILABLE\",\"capabilities\":[\"RFID_READER\"],\"connectors\":[{\"id\":\"1\",\"standard\":\"IEC_62196_T2\",\"format\":\"SOCKET\",\"power_type\":\"AC_3_PHASE\",\"max_voltage\":230,\"max_amperage\":16,\"tariff_ids\":[\"T1\",\"T2\"],\"last_updated\":\"2026-12-01T00:00:00Z\"}],\"last_updated\":\"2026-12-01T00:00:00Z\"}],\"last_updated\":\"2026-12-01T00:00:00Z\"}"
+    }
+
+    public static void Main() {
+        // ── helpers
+        T.Check("base64 encode", Ocpi.Base64Encode("token-123") == "dG9rZW4tMTIz")
+        T.Check("base64 decode", Ocpi.Base64Decode("dG9rZW4tMTIz") == "token-123")
+        T.Check("base64 decode without padding", Ocpi.Base64Decode("YWI") == "ab")
+        T.Check("base64 decode rejects non-base64", Ocpi.Base64Decode("not base64!") == "")
+        T.Check("base64 decode rejects binary", Ocpi.Base64Decode("AAEC") == "")
+        T.Check("TokenOf", Ocpi.TokenOf("Token abc") == "abc" && Ocpi.TokenOf("token  abc ") == "abc")
+        T.Check("TokenOf other scheme", Ocpi.TokenOf("Bearer abc") == "" && Ocpi.TokenOf("") == "")
+        T.Check("AuthHeader 2.1.1 clear", Ocpi.AuthHeader("2.1.1", "abc") == "Token abc")
+        T.Check("AuthHeader 2.2.1 base64", Ocpi.AuthHeader("2.2.1", "abc") == "Token YWJj")
+        T.Check("ParseTime Z", Ocpi.ParseTime("2026-12-01T00:00:00Z") == 1796083200)
+        T.Check("ParseTime fraction", Ocpi.ParseTime("2026-12-01T00:00:00.123Z") == 1796083200)
+        T.Check("ParseTime offset", Ocpi.ParseTime("2026-12-01T01:00:00+01:00") == 1796083200)
+        T.Check("ParseTime no zone (2.1.1)", Ocpi.ParseTime("2026-12-01T00:00:00") == 1796083200)
+        T.Check("ParseTime rejects", Ocpi.ParseTime("2026-13-01T00:00:00Z") < 0 && Ocpi.ParseTime("yesterday") < 0
+                && Ocpi.ParseTime("2026-12-01T00:00:00Zx") < 0)
+        T.Check("IsoOf", Ocpi.IsoOf(1796083200) == "2026-12-01T00:00:00Z")
+        T.Check("Now parses", Ocpi.ParseTime(Ocpi.Now()) > 1796083200)
+        T.Check("NewToken", String_Length(Ocpi.NewToken()) == 36 && Ocpi.NewToken() != Ocpi.NewToken())
+        T.Check("UnknownToken per version", Ocpi.UnknownToken("2.1.1") == 2000 && Ocpi.UnknownToken("2.2.1") == 2004)
+        let env: JsonValue = T.P(Ocpi.Envelope(1000, "Success", Json.OfInt(5)))
+        T.Check("Envelope", OcpiJson.Int(env, "status_code") == 1000 && OcpiJson.Int(env, "data") == 5
+                && Ocpi.ParseTime(OcpiJson.Str(env, "timestamp")) > 0)
+        T.Check("NextLink", OcpiClient.NextLink("<http://x/a?offset=3&limit=3>; rel=\"next\"") == "http://x/a?offset=3&limit=3")
+        T.Check("NextLink none", OcpiClient.NextLink("") == "" && OcpiClient.NextLink("<http://x>; rel=\"prev\"") == "")
+
+        // ── validation
+        let loc: JsonValue = T.P(Program.Loc())
+        T.Check("valid location 2.2.1", OcpiValidator.Check("2.2.1", "Location", loc, false).Ok)
+        T.Check("valid location 2.3.0", OcpiValidator.Check("2.3.0", "Location", loc, false).Ok)
+        let l2: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.Remove(l2, "city")
+        let c1: OcpiCheck = OcpiValidator.Check("2.2.1", "Location", l2, false)
+        T.Check("missing required field", !c1.Ok && c1.Text == "Location.city is required")
+        T.Check("partial check skips required", OcpiValidator.Check("2.2.1", "Location", l2, true).Ok)
+        let l3: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.PutStr(l3, "country_code", "FRA")
+        T.Check("length limit", !OcpiValidator.Check("2.2.1", "Location", l3, false).Ok)
+        let l4: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.PutStr(OcpiJson.At(l4, "evses", 0), "status", "SLEEPING")
+        let c4: OcpiCheck = OcpiValidator.Check("2.2.1", "Location", l4, false)
+        T.Check("closed enum", !c4.Ok && String_IndexOf(c4.Text, "evses[0].status") >= 0)
+        let l5: JsonValue = OcpiJson.Clone(loc)
+        let caps = OcpiJson.NewArray()
+        caps.AppendItem(Json.OfString("FUTURE_CAPABILITY"))
+        OcpiJson.Put(OcpiJson.At(l5, "evses", 0), "capabilities", caps)
+        T.Check("open enum (2.3.0) accepts new values", OcpiValidator.Check("2.3.0", "Location", l5, false).Ok)
+        T.Check("closed in 2.2.1", !OcpiValidator.Check("2.2.1", "Location", l5, false).Ok)
+        let l6: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.PutStr(l6, "publish", "yes")
+        T.Check("boolean type", !OcpiValidator.Check("2.2.1", "Location", l6, false).Ok)
+        let l7: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.PutStr(l7, "last_updated", "2026-12-01")
+        T.Check("datetime format", !OcpiValidator.Check("2.2.1", "Location", l7, false).Ok)
+        let l8: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.PutStr(l8, "evses", "none")
+        T.Check("list expected", !OcpiValidator.Check("2.2.1", "Location", l8, false).Ok)
+        T.Check("unknown fields accepted", OcpiValidator.Check("2.2.1", "DisplayText", T.P("{\"language\":\"en\",\"text\":\"x\",\"x_extra\":1}"), false).Ok)
+        T.Check("CheckText bad JSON", !OcpiValidator.CheckText("2.2.1", "Token", "{x", false).Ok)
+        T.Check("model has objects", OcpiValidator.HasObject("2.3.0", "TaxAmount") && !OcpiValidator.HasObject("2.2.1", "TaxAmount"))
+        T.Check("enum values", OcpiValidator.EnumValues("2.2.1", "TokenType").Count() >= 4)
+
+        // ── projections
+        let p221: JsonValue = OcpiValidator.Project("2.2.1", "Location", loc)
+        T.Check("2.2.1 drops help_phone", !p221.Has("help_phone") && p221.Has("parking_type"))
+        let p230: JsonValue = OcpiValidator.Project("2.3.0", "Location", loc)
+        T.Check("2.3.0 keeps help_phone", OcpiJson.Str(p230, "help_phone") == "+331")
+        let price: JsonValue = T.P("{\"excl_vat\":10.0,\"incl_vat\":12.0}")
+        let pp: JsonValue = OcpiValidator.Project("2.3.0", "Price", price)
+        T.Check("2.3.0 price before_taxes", OcpiJson.Num(pp, "before_taxes") == 10.0 && !pp.Has("excl_vat"))
+        T.Check("2.3.0 price taxes", OcpiJson.Num(OcpiJson.At(pp, "taxes", 0), "amount") == 2.0)
+        T.Check("2.2.1 price unchanged", OcpiJson.Num(OcpiValidator.Project("2.2.1", "Price", price), "incl_vat") == 12.0)
+
+        // ── 2.1.1 conversions
+        let l211: JsonValue = Ocpi211.LocationDown(loc)
+        let c211: JsonValue = OcpiJson.At(OcpiJson.At(l211, "evses", 0), "connectors", 0)
+        T.Check("2.1.1 location type", OcpiJson.Str(l211, "type") == "ON_STREET" && !l211.Has("country_code"))
+        T.Check("2.1.1 connector", OcpiJson.Int(c211, "voltage") == 230 && OcpiJson.Int(c211, "amperage") == 16
+                && OcpiJson.Str(c211, "tariff_id") == "T1" && !c211.Has("max_voltage"))
+        T.Check("2.1.1 location valid", OcpiValidator.Check("2.1.1", "Location", l211, false).Ok)
+        let l9: JsonValue = OcpiJson.Clone(loc)
+        OcpiJson.AddStr(OcpiJson.At(l9, "evses", 0), "capabilities", "PED_TERMINAL")
+        let caps211: JsonValue = OcpiJson.At(Ocpi211.LocationDown(l9), "evses", 0).Get("capabilities")
+        T.Check("2.1.1 drops capabilities it does not define", caps211.Length() == 1 && caps211.At(0).AsString() == "RFID_READER")
+        T.Check("2.1.1 original untouched", OcpiJson.Int(OcpiJson.At(OcpiJson.At(loc, "evses", 0), "connectors", 0), "max_voltage") == 230)
+        T.Check("LocationTypeOf", Ocpi211.LocationTypeOf("ALONG_MOTORWAY") == "OTHER" && Ocpi211.LocationTypeOf("") == "UNKNOWN")
+        let cr: JsonValue = T.P("{\"token\":\"t\",\"url\":\"http://x/versions\",\"roles\":[{\"role\":\"CPO\",\"business_details\":{\"name\":\"N\"},\"party_id\":\"AMA\",\"country_code\":\"FR\"}]}")
+        let cd: JsonValue = Ocpi211.CredentialsDown(cr)
+        T.Check("credentials down", OcpiJson.Str(cd, "party_id") == "AMA" && !cd.Has("roles")
+                && OcpiValidator.Check("2.1.1", "Credentials", cd, false).Ok)
+        let cu: JsonValue = Ocpi211.CredentialsUp(cd, "EMSP")
+        T.Check("credentials up", OcpiJson.Str(OcpiJson.At(cu, "roles", 0), "role") == "EMSP"
+                && OcpiValidator.Check("2.2.1", "Credentials", cu, false).Ok)
+        let t211: JsonValue = T.P("{\"uid\":\"U1\",\"type\":\"RFID\",\"auth_id\":\"C1\",\"issuer\":\"I\",\"valid\":true,\"whitelist\":\"ALLOWED\",\"last_updated\":\"2026-12-01T00:00:00Z\"}")
+        let tu: JsonValue = Ocpi211.TokenUp(t211, "NL", "EMS")
+        T.Check("token up", OcpiJson.Str(tu, "contract_id") == "C1" && OcpiJson.Str(tu, "country_code") == "NL"
+                && OcpiValidator.Check("2.2.1", "Token", tu, false).Ok)
+        T.Check("token down", OcpiJson.Str(Ocpi211.TokenDown(tu), "auth_id") == "C1")
+        T.Check("result down", Ocpi211.ResultDown("EVSE_OCCUPIED") == "REJECTED" && Ocpi211.ResultDown("ACCEPTED") == "ACCEPTED")
+        let rn: JsonValue = Ocpi211.CommandUp("RESERVE_NOW", T.P("{\"reservation_id\":7,\"token\":{\"uid\":\"U\",\"auth_id\":\"C\"}}"), "NL", "EMS")
+        T.Check("command up", OcpiJson.Str(rn, "reservation_id") == "7"
+                && OcpiJson.Str(OcpiJson.Obj(rn, "token"), "contract_id") == "C")
+
+        // ── store
+        let st: OcpiStore = OcpiStore.Memory()
+        for i in 0..10 {
+            st.Put("k", "id" + String_FromInt(i), "{\"n\":" + String_FromInt(i) + "}", 1000 + i)
+        }
+        st.Put("k", "id3", "{\"n\":33}", 1003)
+        T.Check("store get", st.Get("k", "id3") == "{\"n\":33}" && st.Get("k", "nope") == "")
+        let q = new OcpiQuery()
+        q.Kind = "k"
+        q.Offset = 2
+        q.Limit = 3
+        let pg: OcpiPage = st.List(q)
+        T.Check("store page", pg.Total == 10 && pg.Items.Count() == 3 && pg.Items.Get(0) == "{\"n\":2}")
+        q.Offset = 0
+        q.Limit = 100
+        q.DateFrom = 1004
+        q.DateTo = 1007
+        T.Check("store dates", st.List(q).Total == 3)
+        st.Delete("k", "id0")
+        T.Check("store delete", st.Get("k", "id0") == "" && st.All("k").Total == 9)
+        T.Check("store kinds apart", st.All("other").Total == 0)
+
+        // ── typed objects
+        let tok = new OcpiToken()
+        tok.SetUid("U9").SetType("RFID").SetValid(true).SetLastUpdated("2026-12-01T00:00:00Z")
+        T.Check("typed setters", tok.Uid() == "U9" && tok.Valid() && tok.HasType() && !tok.HasIssuer())
+        let tl: OcpiLocation = OcpiLocation.Parse(Program.Loc())
+        T.Check("typed nested", tl.EvsesCount() == 1 && tl.EvsesAt(0).ConnectorsAt(0).MaxVoltage() == 230
+                && tl.EvsesAt(0).ConnectorsAt(0).TariffIdsAt(1) == "T2" && tl.Coordinates().Latitude() == "48.85")
+        let party = new OcpiParty()
+        party.IncomingToken = "in"
+        party.Version = "2.2.1"
+        party.Endpoints = T.P("[{\"identifier\":\"tokens\",\"role\":\"SENDER\",\"url\":\"http://e/tokens\"},{\"identifier\":\"locations\",\"role\":\"RECEIVER\",\"url\":\"http://e/locations\"}]")
+        party.TakeRoles(OcpiJson.Get(cr, "roles"))
+        T.Check("party endpoint by role", party.EndpointUrl("tokens", "SENDER") == "http://e/tokens"
+                && party.EndpointUrl("tokens", "RECEIVER") == "")
+        let back: OcpiParty = OcpiParty.FromJson(party.ToJson())
+        T.Check("party round trip", back.IncomingToken == "in" && back.Is("fr", "ama") && back.EndpointUrl("locations", "RECEIVER") == "http://e/locations")
+
+        Console.WriteLine("unit tests done")
+    }
+}

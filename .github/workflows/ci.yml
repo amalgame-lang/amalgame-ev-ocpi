@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  generated:
+    name: Generated code is up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Regenerate from the committed model
+        run: |
+          python3 tools/gen.py
+          git diff --exit-code
+
+  test:
+    name: Test against amc ${{ matrix.amc-tag }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        amc-tag: [v0.9.5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgc-dev libssl-dev libnghttp2-dev libpq-dev openssl python3
+      - name: Checkout dependencies
+        run: |
+          set -e
+          cd ..
+          clone() { git clone -q --depth 1 --branch "$2" "https://github.com/amalgame-lang/$1.git" "$1"; }
+          clone amalgame-web                  v0.44.0
+          clone amalgame-net-http             v0.35.0
+          clone amalgame-threading            v0.1.1
+          clone amalgame-async                v0.4.1
+          clone amalgame-tls                  v0.3.7
+          clone amalgame-crypto               v0.9.0
+          clone amalgame-datetime             v0.2.2
+          clone amalgame-random               v0.1.0
+          clone amalgame-logging              v0.3.0
+          clone amalgame-database-nosql-redis v0.3.0
+          clone amalgame-compress             v0.1.0
+          clone amalgame-database-postgresql  v0.5.2
+          clone amalgame-net-websocket        v0.2.0
+          clone amalgame-ev-ocpp              v0.2.0
+      - name: Download amc ${{ matrix.amc-tag }}
+        run: |
+          set -e
+          TAG="${{ matrix.amc-tag }}"
+          VERSION="${TAG#v}"
+          curl -sSL -o amc.tar.gz \
+            "https://github.com/amalgame-lang/Amalgame/releases/download/${TAG}/amc-${VERSION}-linux-x86_64.tar.gz"
+          mkdir -p $RUNNER_TEMP/amc-install
+          tar -xzf amc.tar.gz -C $RUNNER_TEMP/amc-install --strip-components=1
+          echo "AMC=$RUNNER_TEMP/amc-install/bin/amc" >> $GITHUB_ENV
+
+      - name: Run tests
+        run: ./tests/run_tests.sh "$AMC"

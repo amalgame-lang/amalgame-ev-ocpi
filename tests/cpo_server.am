@@ -1,0 +1,221 @@
+// Test CPO for tests/emsp_test.py: the OCPI interfaces under /ocpi, plus
+// /admin routes (no authentication, tests only) that drive the CPO side:
+// register with an eMSP, publish objects, authorize a token, pull tokens.
+//
+//   cpo_server <port>
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Web
+import Amalgame.Threading
+import Amalgame.Ev.Ocpi
+
+public class Program {
+    public static JsonValue Loc(int i, string now) {
+        let si: string = String_FromInt(i)
+        let c = new OcpiConnector()
+        c.SetId("1").SetStandard("IEC_62196_T2").SetFormat("SOCKET").SetPowerType("AC_3_PHASE")
+        c.SetMaxVoltage(230).SetMaxAmperage(32).AddTariffIds("TARIFF-1").SetLastUpdated(now)
+        let e = new OcpiEVSE()
+        e.SetUid("EVSE-" + si + "-1").SetEvseId("FR*AMA*E" + si + "1").SetStatus("AVAILABLE")
+        e.AddCapabilities("REMOTE_START_STOP_CAPABLE").AddConnectors(c).SetLastUpdated(now)
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let l = new OcpiLocation()
+        l.SetId("LOC-" + si).SetPublish(true).SetName("Site " + si).SetAddress(si + " rue de Rivoli")
+        l.SetCity("Paris").SetPostalCode("75001").SetCountry("FRA").SetCoordinates(g)
+        l.SetParkingType("PARKING_LOT").SetTimeZone("Europe/Paris").AddEvses(e).SetLastUpdated(now)
+        l.SetHelpPhone("+33100000000")
+        return l.Raw
+    }
+
+    public static JsonValue Tariff(string id, string now) {
+        let pc = new OcpiPriceComponent()
+        pc.SetType("ENERGY").SetPrice(0.25).SetVat(20.0).SetStepSize(1)
+        let el = new OcpiTariffElement()
+        el.AddPriceComponents(pc)
+        let t = new OcpiTariff()
+        let txt = new OcpiDisplayText()
+        txt.SetLanguage("en").SetText("0.25 EUR per kWh")
+        t.SetId(id).SetCurrency("EUR").AddTariffAltText(txt).AddElements(el).SetLastUpdated(now)
+        let mp = new OcpiPrice()
+        mp.SetExclVat(1.0).SetInclVat(1.2)
+        t.SetMinPrice(mp)
+        return t.Raw
+    }
+
+    public static OcpiCdrToken Tok(string cc, string pid, string uid) {
+        let t = new OcpiCdrToken()
+        t.SetCountryCode(cc).SetPartyId(pid).SetUid(uid).SetType("RFID").SetContractId(cc + "-" + pid + "-C" + uid)
+        return t
+    }
+
+    public static JsonValue Session(string id, string cc, string pid, string status, string start, string now) {
+        let s = new OcpiSession()
+        s.SetId(id).SetStartDateTime(start).SetKwh(1.5).SetCdrToken(Program.Tok(cc, pid, "U-" + id))
+        s.SetAuthMethod("WHITELIST").SetLocationId("LOC-1").SetEvseUid("EVSE-1-1").SetConnectorId("1")
+        s.SetCurrency("EUR").SetStatus(status).SetLastUpdated(now)
+        let tc = new OcpiPrice()
+        tc.SetExclVat(0.38).SetInclVat(0.45)
+        s.SetTotalCost(tc)
+        return s.Raw
+    }
+
+    public static JsonValue Cdr(string id, string cc, string pid, string start, string end, string now) {
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let cl = new OcpiCdrLocation()
+        cl.SetId("LOC-1").SetAddress("1 rue de Rivoli").SetCity("Paris").SetPostalCode("75001").SetCountry("FRA")
+        cl.SetCoordinates(g).SetEvseUid("EVSE-1-1").SetEvseId("FR*AMA*E11").SetConnectorId("1")
+        cl.SetConnectorStandard("IEC_62196_T2").SetConnectorFormat("SOCKET").SetConnectorPowerType("AC_3_PHASE")
+        let d = new OcpiCdrDimension()
+        d.SetType("ENERGY").SetVolume(12.5)
+        let p = new OcpiChargingPeriod()
+        p.SetStartDateTime(start).AddDimensions(d)
+        let tc = new OcpiPrice()
+        tc.SetExclVat(3.13).SetInclVat(3.75)
+        let c = new OcpiCDR()
+        c.SetId(id).SetStartDateTime(start).SetEndDateTime(end).SetCdrToken(Program.Tok(cc, pid, "U-" + id))
+        c.SetAuthMethod("WHITELIST").SetCdrLocation(cl).SetCurrency("EUR").AddChargingPeriods(p)
+        c.SetTotalCost(tc).SetTotalEnergy(12.5).SetTotalTime(1.25).SetLastUpdated(now)
+        return c.Raw
+    }
+
+    public static HttpResponse J(string s) { return HttpResponse.New().Json(s) }
+
+    public static HttpResponse Err(string e) {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "error", e)
+        return Program.J(Json.Encode(o))
+    }
+
+    public static void Main() {
+        let port: int = String_ToInt(Args_Get(1))
+        let base: string = "http://127.0.0.1:" + String_FromInt(port) + "/ocpi"
+        let cpo: OcpiCpo = OcpiCpo.New("FR", "AMA", "Amalgame Test CPO", base)
+        cpo.WithMaxLimit(3).WithClientTimeoutMs(5000)
+        cpo.AllowTokenA("TOKEN-A-1", "eMSP 1")
+        cpo.AllowTokenA("TOKEN-A-2", "eMSP 2")
+        cpo.AllowTokenA("TOKEN-A-3", "eMSP 3")
+        cpo.AllowTokenA("TOKEN-A-4", "eMSP 4")
+
+        // seed: 7 locations, 2 tariffs, 5 sessions, 4 CDRs, last_updated
+        // one day apart so date_from / date_to select a range
+        let day0: int = Ocpi.ParseTime("2026-12-01T00:00:00Z")
+        for i in 1..8 {
+            let now: string = Ocpi.IsoOf(day0 + i * 86400)
+            let err: string = cpo.PutLocation(Program.Loc(i, now))
+            if (String_Length(err) > 0) { Console.WriteLine("seed location: " + err) }
+        }
+        cpo.PutTariff(Program.Tariff("TARIFF-1", Ocpi.IsoOf(day0)))
+        cpo.PutTariff(Program.Tariff("TARIFF-2", Ocpi.IsoOf(day0 + 3600)))
+        for i in 1..6 {
+            let t: string = Ocpi.IsoOf(day0 + i * 86400)
+            let err: string = cpo.PutSession(Program.Session("S-" + String_FromInt(i), "NL", "EMS", "COMPLETED", t, t))
+            if (String_Length(err) > 0) { Console.WriteLine("seed session: " + err) }
+        }
+        for i in 1..5 {
+            let t: string = Ocpi.IsoOf(day0 + i * 86400)
+            let err: string = cpo.PutCdr(Program.Cdr("CDR-" + String_FromInt(i), "NL", "EMS", t, Ocpi.IsoOf(day0 + i * 86400 + 4500), t))
+            if (String_Length(err) > 0) { Console.WriteLine("seed cdr: " + err) }
+        }
+
+        // commands: accepted (but STOP_SESSION of an unknown session),
+        // completed 100 ms later on another thread
+        let handler = (c: OcpiCommand) => {
+            if (c.Type == "STOP_SESSION" && cpo.SessionJson(c.SessionId()) == null) { return "REJECTED" }
+            let later = (a: int) => {
+                Ocpi.SleepMs(100)
+                var result: string = "ACCEPTED"
+                if (c.Type == "UNLOCK_CONNECTOR") { result = "FAILED" }
+                cpo.CompleteCommand(c, result, "done by the test CPO")
+                return 0
+            }
+            Threading.ThreadSpawn(later, 0)
+            return "ACCEPTED"
+        }
+        cpo.WithCommandHandler(handler)
+
+        let app: WebApp = cpo.App()
+        app.Post("/admin/register", (ctx: WebContext) => {
+            let b: JsonValue = OcpiJson.Parse(ctx.Body)
+            return Program.Err(cpo.Register(OcpiJson.Str(b, "url"), OcpiJson.Str(b, "token")))
+        })
+        app.Post("/admin/update", (ctx: WebContext) => {
+            let p: OcpiParty = cpo.PartyOf(ctx.QueryParam("cc"), ctx.QueryParam("pid"))
+            if (p == null) { return Program.Err("no such party") }
+            return Program.Err(cpo.UpdateCredentials(p))
+        })
+        app.Post("/admin/unregister", (ctx: WebContext) => {
+            let p: OcpiParty = cpo.PartyOf(ctx.QueryParam("cc"), ctx.QueryParam("pid"))
+            if (p == null) { return Program.Err("no such party") }
+            return Program.Err(cpo.Unregister(p))
+        })
+        app.Post("/admin/evse", (ctx: WebContext) => {
+            return Program.Err(cpo.SetEvseStatus(ctx.QueryParam("loc"), ctx.QueryParam("evse"), ctx.QueryParam("status")))
+        })
+        app.Post("/admin/location", (ctx: WebContext) => {
+            let b: JsonValue = OcpiJson.Parse(ctx.Body)
+            if (b == null) { return Program.Err("bad json") }
+            return Program.Err(cpo.PutLocation(b))
+        })
+        app.Post("/admin/session", (ctx: WebContext) => {
+            let b: JsonValue = OcpiJson.Parse(ctx.Body)
+            if (b == null) { return Program.Err("bad json") }
+            return Program.Err(cpo.PutSession(b))
+        })
+        app.Post("/admin/new-session", (ctx: WebContext) => {
+            let now: string = Ocpi.Now()
+            return Program.Err(cpo.PutSession(Program.Session(ctx.QueryParam("id"), ctx.QueryParam("cc"), ctx.QueryParam("pid"), "ACTIVE", now, now)))
+        })
+        app.Post("/admin/new-cdr", (ctx: WebContext) => {
+            let now: string = Ocpi.Now()
+            return Program.Err(cpo.PutCdr(Program.Cdr(ctx.QueryParam("id"), ctx.QueryParam("cc"), ctx.QueryParam("pid"), now, now, now)))
+        })
+        app.Post("/admin/authorize", (ctx: WebContext) => {
+            let refs = OcpiJson.NewObject()
+            OcpiJson.PutStr(refs, "location_id", "LOC-1")
+            OcpiJson.AddStr(refs, "evse_uids", "EVSE-1-1")
+            let info: OcpiAuthorizationInfo = cpo.Authorize(ctx.QueryParam("cc"), ctx.QueryParam("pid"), ctx.QueryParam("uid"), ctx.QueryParam("type"), refs)
+            if (info == null) { return Program.Err(cpo.Why) }
+            return Program.J(info.ToJson())
+        })
+        app.Post("/admin/pull", (ctx: WebContext) => {
+            let p: OcpiParty = cpo.PartyOf(ctx.QueryParam("cc"), ctx.QueryParam("pid"))
+            if (p == null) { return Program.Err("no such party") }
+            let n: int = cpo.PullTokens(p)
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutInt(o, "count", n)
+            OcpiJson.PutStr(o, "error", cpo.Why)
+            return Program.J(Json.Encode(o))
+        })
+        app.Get("/admin/token", (ctx: WebContext) => {
+            let t: OcpiToken = cpo.FindToken(ctx.QueryParam("cc"), ctx.QueryParam("pid"), ctx.QueryParam("uid"), ctx.QueryParam("type"))
+            if (t == null) { return Program.Err("unknown") }
+            return Program.J(t.ToJson())
+        })
+        app.Get("/admin/evse", (ctx: WebContext) => {
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutStr(o, "status", cpo.EvseStatus(ctx.QueryParam("loc"), ctx.QueryParam("evse")))
+            return Program.J(Json.Encode(o))
+        })
+        app.Post("/admin/flush", (ctx: WebContext) => {
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutBool(o, "idle", cpo.WaitOutbox(8000))
+            return Program.J(Json.Encode(o))
+        })
+        app.Get("/admin/stats", (ctx: WebContext) => {
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutInt(o, "pushes_sent", cpo.PushesSent)
+            OcpiJson.PutInt(o, "pushes_failed", cpo.PushesFailed)
+            OcpiJson.PutStr(o, "last_push_error", cpo.LastPushError)
+            OcpiJson.PutInt(o, "parties", cpo.RegisteredParties().Count())
+            OcpiJson.PutInt(o, "pending_commands", cpo.PendingCommands().Count())
+            return Program.J(Json.Encode(o))
+        })
+        Console.WriteLine("cpo listening on " + String_FromInt(port))
+        cpo.ServeApp(app, port)
+    }
+}

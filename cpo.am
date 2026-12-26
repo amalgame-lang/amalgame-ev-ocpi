@@ -1,0 +1,1097 @@
+// amalgame-ev-ocpi — the CPO server.
+//
+//   let cpo = OcpiCpo.New("FR", "AMA", "Amalgame CPO", "https://cpo.example.com/ocpi")
+//       .WithStore(OcpiStore.Memory())
+//       .WithCommandHandler((c: OcpiCommand) => { ...; return "ACCEPTED" })
+//   cpo.AllowTokenA("token-given-to-the-emsp", "Some eMSP")
+//   cpo.PutLocation(location.Raw)
+//   cpo.Serve(18300)
+//
+// Interfaces (one set per version, under BaseUrl):
+//
+//   GET  /versions, /{version}                        version information
+//   GET POST PUT DELETE /{version}/credentials       registration (tokens A, B, C)
+//   GET  /{version}/locations[/{loc}[/{evse}[/{conn}]]]   sender, paginated
+//   GET  /{version}/sessions, /cdrs, /tariffs         sender, paginated
+//   GET PUT PATCH /{version}/tokens/{cc}/{party}/{uid}[?type=]   receiver
+//   POST /{version}/commands/{command}                receiver
+//
+// and, as a client of the registered eMSPs: pushes of Locations, EVSE
+// status, Sessions, CDRs and Tariffs to their receiver interfaces (on
+// the outbox thread), real-time authorization and token pulls against
+// their Tokens sender interface, asynchronous command results, and the
+// registration started from our side (Register, UpdateCredentials,
+// Unregister).
+//
+// Objects are stored in the 2.2.1 shape, with the optional fields 2.3.0
+// added (help_phone, parking, connector capabilities...), and converted
+// per request: projected onto 2.2.1 (2.3.0 fields dropped) or 2.3.0
+// (prices converted, see OcpiValidator.Project), converted to 2.1.1 by
+// Ocpi211.
+//
+// The server runs one thread per connection (WebApp.ServeMt): a
+// handler may call the other party (registration, authorization)
+// without blocking the other requests. The store, the party list and
+// the outbox are protected by a lock.
+
+namespace Amalgame.Ev.Ocpi
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Web
+import Amalgame.Threading
+
+// A command received from an eMSP (Commands module, receiver).
+public class OcpiCommand {
+    public Id:          string      // ours, to complete it later
+    public Type:        string      // START_SESSION, STOP_SESSION, RESERVE_NOW, CANCEL_RESERVATION, UNLOCK_CONNECTOR
+    public Version:     string      // of the request
+    public Party:       OcpiParty
+    public Body:        JsonValue   // the request object, 2.2.1 / 2.3.0 shape
+    public ResponseUrl: string
+    public Result:      string      // the asynchronous result, once completed
+    public Done:        bool
+
+    public OcpiCommand() {
+        this.Id = ""
+        this.Type = ""
+        this.Version = ""
+        this.Party = null
+        this.Body = OcpiJson.NewObject()
+        this.ResponseUrl = ""
+        this.Result = ""
+        this.Done = false
+    }
+
+    public string LocationId()   { return OcpiJson.Str(this.Body, "location_id") }
+    public string EvseUid()      { return OcpiJson.Str(this.Body, "evse_uid") }
+    public string ConnectorId()  { return OcpiJson.Str(this.Body, "connector_id") }
+    public string SessionId()    { return OcpiJson.Str(this.Body, "session_id") }
+    public string ReservationId() { return OcpiJson.Str(this.Body, "reservation_id") }
+    public string AuthorizationReference() { return OcpiJson.Str(this.Body, "authorization_reference") }
+    public OcpiToken Token()     { return OcpiToken.Of(OcpiJson.Obj(this.Body, "token")) }
+}
+
+// A request waiting on the outbox.
+public class OcpiPush {
+    public Party:  OcpiParty
+    public Method: string
+    public Url:    string
+    public Body:   JsonValue
+    public What:   string
+
+    public OcpiPush() {
+        this.Party = null
+        this.Method = ""
+        this.Url = ""
+        this.Body = null
+        this.What = ""
+    }
+}
+
+public class OcpiCpo {
+    public CountryCode: string
+    public PartyId:     string
+    public Name:        string
+    public Website:     string
+    public BaseUrl:     string           // e.g. https://cpo.example.com/ocpi (no trailing /)
+    public Store:       OcpiStore
+    public Parties:     Map<string, OcpiParty>    // by the token they call us with
+    public Commands:    Map<string, OcpiCommand>  // accepted, not completed
+    public Outbox:      List<OcpiPush>
+    public MaxLimit:    int              // page size cap (X-Limit)
+    public CommandTimeoutSec: int
+    public OnCommand:   Closure<OcpiCommand, string>
+    public OnToken:     Closure<OcpiToken, int>
+    public LogFn:       Closure<string, int>
+    public OutboxRunning: bool
+    public OutboxBusy:  bool
+    public PushesSent:  int
+    public PushesFailed: int
+    public LastPushError: string
+    public ClientTimeoutMs: int
+    public Why:         string           // why the last Authorize / PullTokens failed
+
+    public OcpiCpo() {
+        this.CountryCode = ""
+        this.PartyId = ""
+        this.Name = ""
+        this.Website = ""
+        this.BaseUrl = ""
+        this.Store = OcpiStore.Memory()
+        this.Parties = new Map<string, OcpiParty>()
+        this.Commands = new Map<string, OcpiCommand>()
+        this.Outbox = new List<OcpiPush>()
+        this.MaxLimit = 50
+        this.CommandTimeoutSec = 30
+        this.OnCommand = null
+        this.OnToken = null
+        this.LogFn = null
+        this.OutboxRunning = false
+        this.OutboxBusy = false
+        this.PushesSent = 0
+        this.PushesFailed = 0
+        this.LastPushError = ""
+        this.ClientTimeoutMs = 10000
+        this.Why = ""
+    }
+
+    public static OcpiCpo New(string countryCode, string partyId, string name, string baseUrl) {
+        let c = new OcpiCpo()
+        c.CountryCode = countryCode
+        c.PartyId = partyId
+        c.Name = name
+        c.BaseUrl = baseUrl
+        return c
+    }
+
+    public OcpiCpo WithStore(OcpiStore s) { this.Store = s; return this }
+    public OcpiCpo WithWebsite(string url) { this.Website = url; return this }
+    public OcpiCpo WithMaxLimit(int n) { this.MaxLimit = n; return this }
+    public OcpiCpo WithCommandTimeoutSec(int s) { this.CommandTimeoutSec = s; return this }
+    public OcpiCpo WithClientTimeoutMs(int ms) { this.ClientTimeoutMs = ms; return this }
+    public OcpiCpo WithCommandHandler(Closure<OcpiCommand, string> f) { this.OnCommand = f; return this }
+    public OcpiCpo WithTokenHandler(Closure<OcpiToken, int> f) { this.OnToken = f; return this }
+    public OcpiCpo WithLog(Closure<string, int> f) { this.LogFn = f; return this }
+
+    public void Log(string text) {
+        let f: Closure<string, int> = this.LogFn
+        if (f == null) {
+            Console.WriteLine("ocpi: " + text)
+        } else {
+            f(text)
+        }
+    }
+
+    // ── parties ───────────────────────────────────────
+    // Let a party register with `tokenA` (given to it out of band).
+    public OcpiCpo AllowTokenA(string tokenA, string name) {
+        let p: OcpiParty = OcpiParty.WithTokenA(tokenA, name)
+        this.savePartyAs(p, tokenA)
+        return this
+    }
+
+    // Load the parties of the store (call once at start).
+    public int LoadParties() {
+        let page: OcpiPage = this.Store.All("parties")
+        let n: int = page.Items.Count()
+        for i in 0..n {
+            let p: OcpiParty = OcpiParty.FromJson(page.Items.Get(i))
+            Ocpi.Lock()
+            this.Parties.Set(p.IncomingToken, p)
+            Ocpi.Unlock()
+        }
+        return n
+    }
+
+    public void savePartyAs(OcpiParty p, string key) {
+        Ocpi.Lock()
+        this.Parties.Set(key, p)
+        Ocpi.Unlock()
+        this.Store.Put("parties", key, p.ToJson(), Ocpi.ParseTime(Ocpi.Now()))
+    }
+
+    public void forgetKey(string key) {
+        Ocpi.Lock()
+        if (this.Parties.Has(key)) { this.Parties.Remove(key) }
+        Ocpi.Unlock()
+        this.Store.Delete("parties", key)
+    }
+
+    public OcpiParty PartyByToken(string token) {
+        var p: OcpiParty = null
+        Ocpi.Lock()
+        if (this.Parties.Has(token)) { p = this.Parties.Get(token) }
+        Ocpi.Unlock()
+        return p
+    }
+
+    // Registered parties (one entry per party).
+    public List<OcpiParty> RegisteredParties() {
+        let out = new List<OcpiParty>()
+        Ocpi.Lock()
+        let keys: List<string> = this.Parties.Keys()
+        let n: int = keys.Count()
+        for i in 0..n {
+            let p: OcpiParty = this.Parties.Get(keys.Get(i))
+            if (p.Registered && p.IncomingToken == keys.Get(i)) { out.Add(p) }
+        }
+        Ocpi.Unlock()
+        return out
+    }
+
+    public OcpiParty PartyOf(string countryCode, string partyId) {
+        let ps: List<OcpiParty> = this.RegisteredParties()
+        let n: int = ps.Count()
+        for i in 0..n {
+            if (ps.Get(i).Is(countryCode, partyId)) { return ps.Get(i) }
+        }
+        return null
+    }
+
+    // The party of the Authorization header ("Token x", base64 from 2.2
+    // on; the clear form is accepted too), null when unknown.
+    public OcpiParty authParty(WebContext ctx) {
+        let tok: string = Ocpi.TokenOf(ctx.Req.Header("authorization"))
+        if (String_Length(tok) == 0) { return null }
+        let dec: string = Ocpi.Base64Decode(tok)
+        if (String_Length(dec) > 0) {
+            let p: OcpiParty = this.PartyByToken(dec)
+            if (p != null) { return p }
+        }
+        return this.PartyByToken(tok)
+    }
+
+    // ── our credentials ───────────────────────────────
+    public JsonValue OurCredentials(string version, string token) {
+        let c = OcpiJson.NewObject()
+        OcpiJson.PutStr(c, "token", token)
+        OcpiJson.PutStr(c, "url", this.BaseUrl + "/versions")
+        let bd = OcpiJson.NewObject()
+        OcpiJson.PutStr(bd, "name", this.Name)
+        if (String_Length(this.Website) > 0) { OcpiJson.PutStr(bd, "website", this.Website) }
+        let r = OcpiJson.NewObject()
+        OcpiJson.PutStr(r, "role", "CPO")
+        OcpiJson.Put(r, "business_details", bd)
+        OcpiJson.PutStr(r, "party_id", this.PartyId)
+        OcpiJson.PutStr(r, "country_code", this.CountryCode)
+        OcpiJson.Add(c, "roles", r)
+        if (Ocpi.Is211(version)) { return Ocpi211.CredentialsDown(c) }
+        return c
+    }
+
+    // ── responses ─────────────────────────────────────
+    public HttpResponse finish(WebContext ctx, HttpResponse r) {
+        var rid: string = ctx.Req.Header("x-request-id")
+        if (String_Length(rid) == 0) { rid = Ocpi.NewToken() }
+        var cid: string = ctx.Req.Header("x-correlation-id")
+        if (String_Length(cid) == 0) { cid = rid }
+        r.Header("X-Request-ID", rid)
+        r.Header("X-Correlation-ID", cid)
+        return r
+    }
+
+    public HttpResponse unauthorized(WebContext ctx) {
+        return this.finish(ctx, Ocpi.Error(401, 2000, "Invalid or missing token"))
+    }
+
+    public HttpResponse badRequest(WebContext ctx, string text) {
+        return this.finish(ctx, Ocpi.Error(400, 2001, text))
+    }
+
+    public HttpResponse ok(WebContext ctx, JsonValue data) {
+        return this.finish(ctx, Ocpi.Ok(data))
+    }
+
+    // The version of the path, "" (and a reply) when unsupported.
+    public bool versionOk(WebContext ctx) {
+        return Ocpi.Supported(ctx.Param("v"))
+    }
+
+    public HttpResponse unsupported(WebContext ctx) {
+        return this.finish(ctx, Ocpi.Error(404, 3002, "Unsupported version " + ctx.Param("v")))
+    }
+
+    // ── versions ──────────────────────────────────────
+    public HttpResponse hVersions(WebContext ctx) {
+        if (this.authParty(ctx) == null) { return this.unauthorized(ctx) }
+        let list = OcpiJson.NewArray()
+        let vs: List<string> = Ocpi.Versions()
+        let n: int = vs.Count()
+        for i in 0..n {
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutStr(o, "version", vs.Get(i))
+            OcpiJson.PutStr(o, "url", this.BaseUrl + "/" + vs.Get(i))
+            list.AppendItem(o)
+        }
+        return this.ok(ctx, list)
+    }
+
+    public JsonValue endpoint(string version, string module, string role) {
+        let e = OcpiJson.NewObject()
+        OcpiJson.PutStr(e, "identifier", module)
+        if (!Ocpi.Is211(version)) { OcpiJson.PutStr(e, "role", role) }
+        OcpiJson.PutStr(e, "url", this.BaseUrl + "/" + version + "/" + module)
+        return e
+    }
+
+    public HttpResponse hDetails(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        if (this.authParty(ctx) == null) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let d = OcpiJson.NewObject()
+        OcpiJson.PutStr(d, "version", v)
+        let eps = OcpiJson.NewArray()
+        eps.AppendItem(this.endpoint(v, "credentials", "SENDER"))
+        eps.AppendItem(this.endpoint(v, "locations", "SENDER"))
+        eps.AppendItem(this.endpoint(v, "sessions", "SENDER"))
+        eps.AppendItem(this.endpoint(v, "cdrs", "SENDER"))
+        eps.AppendItem(this.endpoint(v, "tariffs", "SENDER"))
+        eps.AppendItem(this.endpoint(v, "tokens", "RECEIVER"))
+        eps.AppendItem(this.endpoint(v, "commands", "RECEIVER"))
+        OcpiJson.Put(d, "endpoints", eps)
+        return this.ok(ctx, d)
+    }
+
+    // ── credentials (receiver side: the party registers with us) ──
+    public HttpResponse hCredentialsGet(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null) { return this.unauthorized(ctx) }
+        return this.ok(ctx, this.OurCredentials(ctx.Param("v"), p.IncomingToken))
+    }
+
+    public HttpResponse hCredentialsPost(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null) { return this.unauthorized(ctx) }
+        if (p.Registered) {
+            return this.finish(ctx, Ocpi.Error(405, 2000, "Already registered: use PUT to update the credentials"))
+        }
+        return this.register(ctx, p)
+    }
+
+    public HttpResponse hCredentialsPut(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null) { return this.unauthorized(ctx) }
+        if (!p.Registered) {
+            return this.finish(ctx, Ocpi.Error(405, 2000, "Not registered: use POST to register"))
+        }
+        return this.register(ctx, p)
+    }
+
+    public HttpResponse hCredentialsDelete(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null) { return this.unauthorized(ctx) }
+        if (!p.Registered) {
+            return this.finish(ctx, Ocpi.Error(405, 2000, "Not registered"))
+        }
+        this.forgetKey(p.IncomingToken)
+        this.Log("party " + p.CountryCode + "/" + p.PartyId + " unregistered")
+        return this.ok(ctx, null)
+    }
+
+    // POST / PUT credentials: fetch the party's versions and endpoints
+    // with its token B, then answer with a new token C.
+    public HttpResponse register(WebContext ctx, OcpiParty p) {
+        let v: string = ctx.Param("v")
+        let body: JsonValue = OcpiJson.Parse(ctx.Body)
+        if (body == null) { return this.badRequest(ctx, "body is not valid JSON") }
+        let chk: OcpiCheck = OcpiValidator.Check(v, "Credentials", body, false)
+        if (!chk.Ok) { return this.badRequest(ctx, chk.Text) }
+        var creds: JsonValue = body
+        if (Ocpi.Is211(v)) { creds = Ocpi211.CredentialsUp(body, "EMSP") }
+        let tokenB: string = OcpiJson.Str(creds, "token")
+        let url: string = OcpiJson.Str(creds, "url")
+        let c: OcpiClient = OcpiClient.New(v, tokenB).WithTimeoutMs(this.ClientTimeoutMs).WithCorrelation(ctx.Req.Header("x-correlation-id"))
+        let vr: OcpiResult = c.Get(url)
+        if (!vr.Ok()) {
+            return this.finish(ctx, Ocpi.Error(400, 3001, "Unable to use the client's API: GET versions: " + vr.Describe()))
+        }
+        var detailsUrl: string = ""
+        let n: int = vr.Data.Length()
+        for i in 0..n {
+            if (OcpiJson.Str(vr.Data.At(i), "version") == v) { detailsUrl = OcpiJson.Str(vr.Data.At(i), "url") }
+        }
+        if (String_Length(detailsUrl) == 0) {
+            return this.finish(ctx, Ocpi.Error(400, 3002, "Unsupported version: the party does not offer " + v))
+        }
+        let dr: OcpiResult = c.Get(detailsUrl)
+        if (!dr.Ok()) {
+            return this.finish(ctx, Ocpi.Error(400, 3001, "Unable to use the client's API: GET version details: " + dr.Describe()))
+        }
+        let eps: JsonValue = dr.Data.Get("endpoints")
+        if (!eps.IsArray() || eps.Length() == 0) {
+            return this.finish(ctx, Ocpi.Error(400, 3003, "No matching endpoints"))
+        }
+        let old: string = p.IncomingToken
+        let tokenC: string = Ocpi.NewToken()
+        p.OutgoingToken = tokenB
+        p.Version = v
+        p.VersionsUrl = url
+        p.Endpoints = eps
+        p.TakeRoles(creds.Get("roles"))
+        p.Registered = true
+        p.IncomingToken = tokenC
+        this.savePartyAs(p, tokenC)
+        this.forgetKey(old)
+        this.Log("party " + p.CountryCode + "/" + p.PartyId + " registered, OCPI " + v)
+        return this.ok(ctx, this.OurCredentials(v, tokenC))
+    }
+
+    // ── credentials (sender side: we register with the party) ─────
+    // Register with a party that gave us `tokenA` and the URL of its
+    // versions. Picks the newest version both sides support. "" on
+    // success, else why it failed.
+    public string Register(string versionsUrl, string tokenA) {
+        var c: OcpiClient = OcpiClient.New("2.2.1", tokenA).WithTimeoutMs(this.ClientTimeoutMs)
+        var vr: OcpiResult = c.Get(versionsUrl)
+        if (vr.HttpStatus == 401) {
+            c = OcpiClient.New("2.1.1", tokenA).WithTimeoutMs(this.ClientTimeoutMs)
+            vr = c.Get(versionsUrl)
+        }
+        if (!vr.Ok()) { return "GET versions: " + vr.Describe() }
+        var v: string = ""
+        var detailsUrl: string = ""
+        let ours: List<string> = Ocpi.Versions()
+        let m: int = ours.Count()
+        for j in 0..m {
+            let n: int = vr.Data.Length()
+            for i in 0..n {
+                if (String_Length(v) == 0 && OcpiJson.Str(vr.Data.At(i), "version") == ours.Get(j)) {
+                    v = ours.Get(j)
+                    detailsUrl = OcpiJson.Str(vr.Data.At(i), "url")
+                }
+            }
+        }
+        if (String_Length(v) == 0) { return "no common version" }
+        c = OcpiClient.New(v, tokenA).WithTimeoutMs(this.ClientTimeoutMs)
+        let dr: OcpiResult = c.Get(detailsUrl)
+        if (!dr.Ok()) { return "GET version details: " + dr.Describe() }
+        let p = new OcpiParty()
+        p.Version = v
+        p.VersionsUrl = versionsUrl
+        p.Endpoints = dr.Data.Get("endpoints")
+        let credUrl: string = p.EndpointUrl("credentials", "RECEIVER")
+        var url: string = credUrl
+        if (String_Length(url) == 0) { url = p.EndpointUrl("credentials", "SENDER") }
+        if (String_Length(url) == 0) { return "the party has no credentials endpoint" }
+        let tokenB: string = Ocpi.NewToken()
+        p.IncomingToken = tokenB
+        this.savePartyAs(p, tokenB)    // the party calls our versions with token B
+        let r: OcpiResult = c.Post(url, this.OurCredentials(v, tokenB))
+        if (!r.Ok()) {
+            this.forgetKey(tokenB)
+            return "POST credentials: " + r.Describe()
+        }
+        var creds: JsonValue = r.Data
+        if (Ocpi.Is211(v)) { creds = Ocpi211.CredentialsUp(r.Data, "EMSP") }
+        p.OutgoingToken = OcpiJson.Str(creds, "token")
+        p.TakeRoles(creds.Get("roles"))
+        p.Registered = true
+        this.savePartyAs(p, tokenB)
+        this.Log("registered with " + p.CountryCode + "/" + p.PartyId + ", OCPI " + v)
+        return ""
+    }
+
+    // New tokens with a registered party (PUT credentials): a new token
+    // for it to call us, a new one from it.
+    public string UpdateCredentials(OcpiParty p) {
+        let url: string = this.credentialsUrlOf(p)
+        if (String_Length(url) == 0) { return "the party has no credentials endpoint" }
+        let old: string = p.IncomingToken
+        let tokenB: string = Ocpi.NewToken()
+        this.savePartyAs(p, tokenB)    // both tokens work during the update
+        let c: OcpiClient = OcpiClient.For(p, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
+        let r: OcpiResult = c.Put(url, this.OurCredentials(p.Version, tokenB))
+        if (!r.Ok()) {
+            this.forgetKey(tokenB)
+            return "PUT credentials: " + r.Describe()
+        }
+        var creds: JsonValue = r.Data
+        if (Ocpi.Is211(p.Version)) { creds = Ocpi211.CredentialsUp(r.Data, "EMSP") }
+        p.OutgoingToken = OcpiJson.Str(creds, "token")
+        p.TakeRoles(creds.Get("roles"))
+        p.IncomingToken = tokenB
+        this.savePartyAs(p, tokenB)
+        this.forgetKey(old)
+        return ""
+    }
+
+    // Unregister from our side (DELETE credentials), then forget the party.
+    public string Unregister(OcpiParty p) {
+        let url: string = this.credentialsUrlOf(p)
+        var err: string = ""
+        if (String_Length(url) > 0) {
+            let c: OcpiClient = OcpiClient.For(p, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
+            let r: OcpiResult = c.Delete(url)
+            if (!r.Ok()) { err = "DELETE credentials: " + r.Describe() }
+        }
+        this.forgetKey(p.IncomingToken)
+        return err
+    }
+
+    public string credentialsUrlOf(OcpiParty p) {
+        var url: string = p.EndpointUrl("credentials", "RECEIVER")
+        if (String_Length(url) == 0) { url = p.EndpointUrl("credentials", "SENDER") }
+        return url
+    }
+
+    // ── sender modules: lists ─────────────────────────
+    // An object of `kind` as `version` shows it.
+    public JsonValue convertOut(string kind, string version, JsonValue o) {
+        if (version == "2.3.0" || version == "2.2.1") { return OcpiValidator.Project(version, OcpiCpo.objectOf(kind), o) }
+        if (kind == "locations") { return Ocpi211.LocationDown(o) }
+        if (kind == "sessions") { return Ocpi211.SessionDown(o, this.locationJson(OcpiJson.Str(o, "location_id"))) }
+        if (kind == "cdrs") {
+            return Ocpi211.CdrDown(o, this.locationJson(OcpiJson.Str(OcpiJson.Obj(o, "cdr_location"), "id")))
+        }
+        if (kind == "tokens") { return Ocpi211.TokenDown(o) }
+        return OcpiValidator.Project("2.1.1", OcpiCpo.objectOf(kind), o)
+    }
+
+    public static string objectOf(string kind) {
+        if (kind == "locations") { return "Location" }
+        if (kind == "sessions") { return "Session" }
+        if (kind == "cdrs") { return "CDR" }
+        if (kind == "tariffs") { return "Tariff" }
+        if (kind == "tokens") { return "Token" }
+        return ""
+    }
+
+    public JsonValue locationJson(string id) {
+        let s: string = this.Store.Get("locations", id)
+        if (String_Length(s) == 0) { return null }
+        return OcpiJson.Parse(s)
+    }
+
+    public HttpResponse hList(WebContext ctx, string kind) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let q = new OcpiQuery()
+        q.Kind = kind
+        let off: string = ctx.QueryParam("offset")
+        let lim: string = ctx.QueryParam("limit")
+        let df: string = ctx.QueryParam("date_from")
+        let dt: string = ctx.QueryParam("date_to")
+        if (String_Length(off) > 0) {
+            q.Offset = String_ToInt(off)
+            if (q.Offset < 0 || String_FromInt(q.Offset) != off) { return this.badRequest(ctx, "offset: expected a non-negative integer") }
+        }
+        q.Limit = this.MaxLimit
+        if (String_Length(lim) > 0) {
+            let l: int = String_ToInt(lim)
+            if (l < 0 || String_FromInt(l) != lim) { return this.badRequest(ctx, "limit: expected a non-negative integer") }
+            if (l < q.Limit) { q.Limit = l }
+        }
+        if (String_Length(df) > 0) {
+            q.DateFrom = Ocpi.ParseTime(df)
+            if (q.DateFrom < 0) { return this.badRequest(ctx, "date_from: expected a date-time") }
+        }
+        if (String_Length(dt) > 0) {
+            q.DateTo = Ocpi.ParseTime(dt)
+            if (q.DateTo < 0) { return this.badRequest(ctx, "date_to: expected a date-time") }
+        }
+        let page: OcpiPage = this.Store.List(q)
+        let data = OcpiJson.NewArray()
+        let n: int = page.Items.Count()
+        for i in 0..n {
+            let o: JsonValue = OcpiJson.Parse(page.Items.Get(i))
+            if (o != null) { data.AppendItem(this.convertOut(kind, v, o)) }
+        }
+        let r: HttpResponse = Ocpi.Ok(data)
+        r.Header("X-Total-Count", String_FromInt(page.Total))
+        r.Header("X-Limit", String_FromInt(this.MaxLimit))
+        let next: int = q.Offset + n
+        if (n > 0 && next < page.Total) {
+            var url: string = this.BaseUrl + "/" + v + "/" + kind + "?offset=" + String_FromInt(next) + "&limit=" + String_FromInt(q.Limit)
+            if (String_Length(df) > 0) { url = url + "&date_from=" + df }
+            if (String_Length(dt) > 0) { url = url + "&date_to=" + dt }
+            r.Header("Link", "<" + url + ">; rel=\"next\"")
+        }
+        return this.finish(ctx, r)
+    }
+
+    // ── Locations: one object ─────────────────────────
+    public HttpResponse hLocation(WebContext ctx, int depth) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let loc: JsonValue = this.locationJson(ctx.Param("loc"))
+        if (loc == null) { return this.finish(ctx, Ocpi.Error(404, 2003, "Unknown location")) }
+        if (depth == 0) { return this.ok(ctx, this.convertOut("locations", v, loc)) }
+        let evse: JsonValue = OcpiCpo.findIn(loc.Get("evses"), "uid", ctx.Param("evse"))
+        if (evse == null) { return this.finish(ctx, Ocpi.Error(404, 2003, "Unknown EVSE")) }
+        if (depth == 1) {
+            if (!Ocpi.Is211(v)) { return this.ok(ctx, OcpiValidator.Project(v, "EVSE", evse)) }
+            return this.ok(ctx, Ocpi211.EvseDown(evse))
+        }
+        let con: JsonValue = OcpiCpo.findIn(evse.Get("connectors"), "id", ctx.Param("con"))
+        if (con == null) { return this.finish(ctx, Ocpi.Error(404, 2003, "Unknown connector")) }
+        if (!Ocpi.Is211(v)) { return this.ok(ctx, OcpiValidator.Project(v, "Connector", con)) }
+        return this.ok(ctx, Ocpi211.ConnectorDown(con))
+    }
+
+    public static JsonValue findIn(JsonValue list, string field, string value) {
+        if (list == null || !list.IsArray()) { return null }
+        let n: int = list.Length()
+        for i in 0..n {
+            if (OcpiJson.Str(list.At(i), field) == value) { return list.At(i) }
+        }
+        return null
+    }
+
+    // ── Tokens (receiver) ─────────────────────────────
+    public static string tokenKey(string cc, string pid, string uid, string type) {
+        var t: string = type
+        if (String_Length(t) == 0) { t = "RFID" }
+        return String_ToUpper(cc) + "/" + String_ToUpper(pid) + "/" + uid + "/" + t
+    }
+
+    // (an instance method: a static call on the enclosing class from a
+    // lambda does not compile with amc 0.9.5, see the package notes)
+    public string TokenKeyOf(JsonValue tok) {
+        return OcpiCpo.tokenKey(OcpiJson.Str(tok, "country_code"), OcpiJson.Str(tok, "party_id"), OcpiJson.Str(tok, "uid"), OcpiJson.Str(tok, "type"))
+    }
+
+    public HttpResponse hTokenGet(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let key: string = OcpiCpo.tokenKey(ctx.Param("cc"), ctx.Param("pid"), ctx.Param("uid"), ctx.QueryParam("type"))
+        let s: string = this.Store.Get("tokens", key)
+        if (String_Length(s) == 0) { return this.finish(ctx, Ocpi.Error(404, Ocpi.UnknownToken(v), "Unknown token")) }
+        return this.ok(ctx, this.convertOut("tokens", v, OcpiJson.Parse(s)))
+    }
+
+    public HttpResponse hTokenPut(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let body: JsonValue = OcpiJson.Parse(ctx.Body)
+        if (body == null) { return this.badRequest(ctx, "body is not valid JSON") }
+        let chk: OcpiCheck = OcpiValidator.Check(v, "Token", body, false)
+        if (!chk.Ok) { return this.badRequest(ctx, chk.Text) }
+        var tok: JsonValue = body
+        if (Ocpi.Is211(v)) { tok = Ocpi211.TokenUp(body, ctx.Param("cc"), ctx.Param("pid")) }
+        if (OcpiJson.Str(tok, "uid") != ctx.Param("uid")) { return this.badRequest(ctx, "uid of the body differs from the URL") }
+        var type: string = ctx.QueryParam("type")
+        if (String_Length(type) == 0) { type = OcpiJson.Str(tok, "type") }
+        let key: string = OcpiCpo.tokenKey(ctx.Param("cc"), ctx.Param("pid"), ctx.Param("uid"), type)
+        this.Store.Put("tokens", key, Json.Encode(tok), Ocpi.ParseTime(OcpiJson.Str(tok, "last_updated")))
+        this.tokenChanged(tok)
+        return this.ok(ctx, null)
+    }
+
+    public HttpResponse hTokenPatch(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let key: string = OcpiCpo.tokenKey(ctx.Param("cc"), ctx.Param("pid"), ctx.Param("uid"), ctx.QueryParam("type"))
+        let s: string = this.Store.Get("tokens", key)
+        if (String_Length(s) == 0) { return this.finish(ctx, Ocpi.Error(404, Ocpi.UnknownToken(v), "Unknown token")) }
+        let body: JsonValue = OcpiJson.Parse(ctx.Body)
+        if (body == null || !body.IsObject()) { return this.badRequest(ctx, "body is not a JSON object") }
+        if (!body.Has("last_updated")) { return this.badRequest(ctx, "last_updated is required in a PATCH") }
+        let chk: OcpiCheck = OcpiValidator.Check(v, "Token", body, true)
+        if (!chk.Ok) { return this.badRequest(ctx, chk.Text) }
+        var patch: JsonValue = body
+        if (Ocpi.Is211(v)) { OcpiJson.Rename(patch, "auth_id", "contract_id") }
+        let tok: JsonValue = OcpiJson.Parse(s)
+        let keys: List<string> = patch.Keys()
+        let vals: List<JsonValue> = patch.Values()
+        let n: int = keys.Count()
+        for i in 0..n {
+            OcpiJson.Put(tok, keys.Get(i), vals.Get(i))
+        }
+        this.Store.Put("tokens", key, Json.Encode(tok), Ocpi.ParseTime(OcpiJson.Str(tok, "last_updated")))
+        this.tokenChanged(tok)
+        return this.ok(ctx, null)
+    }
+
+    public void tokenChanged(JsonValue tok) {
+        let f: Closure<OcpiToken, int> = this.OnToken
+        if (f != null) { f(OcpiToken.Of(tok)) }
+    }
+
+    // A token received from an eMSP (Tokens module), null when unknown.
+    public OcpiToken FindToken(string countryCode, string partyId, string uid, string type) {
+        let s: string = this.Store.Get("tokens", OcpiCpo.tokenKey(countryCode, partyId, uid, type))
+        if (String_Length(s) == 0) { return null }
+        return OcpiToken.Parse(s)
+    }
+
+    // ── Commands (receiver) ───────────────────────────
+    public static string commandObject(string version, string cmd) {
+        if (cmd == "START_SESSION") { return "StartSession" }
+        if (cmd == "STOP_SESSION") { return "StopSession" }
+        if (cmd == "RESERVE_NOW") { return "ReserveNow" }
+        if (cmd == "UNLOCK_CONNECTOR") { return "UnlockConnector" }
+        if (cmd == "CANCEL_RESERVATION" && !Ocpi.Is211(version)) { return "CancelReservation" }
+        return ""
+    }
+
+    public JsonValue commandResponse(string version, string result, int timeout) {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "result", result)
+        if (!Ocpi.Is211(version)) { OcpiJson.PutInt(o, "timeout", timeout) }
+        return o
+    }
+
+    public HttpResponse hCommand(WebContext ctx) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        let cmd: string = ctx.Param("cmd")
+        let obj: string = OcpiCpo.commandObject(v, cmd)
+        if (String_Length(obj) == 0) {
+            return this.ok(ctx, this.commandResponse(v, "NOT_SUPPORTED", this.CommandTimeoutSec))
+        }
+        let body: JsonValue = OcpiJson.Parse(ctx.Body)
+        if (body == null) { return this.badRequest(ctx, "body is not valid JSON") }
+        let chk: OcpiCheck = OcpiValidator.Check(v, obj, body, false)
+        if (!chk.Ok) { return this.badRequest(ctx, chk.Text) }
+        var canon: JsonValue = body
+        if (Ocpi.Is211(v)) { canon = Ocpi211.CommandUp(cmd, body, p.CountryCode, p.PartyId) }
+        let locId: string = OcpiJson.Str(canon, "location_id")
+        if (canon.Has("location_id") && this.locationJson(locId) == null) {
+            return this.finish(ctx, Ocpi.Error(404, 2003, "Unknown location " + locId))
+        }
+        let c = new OcpiCommand()
+        c.Id = Ocpi.NewToken()
+        c.Type = cmd
+        c.Version = v
+        c.Party = p
+        c.Body = canon
+        c.ResponseUrl = OcpiJson.Str(canon, "response_url")
+        var result: string = "NOT_SUPPORTED"
+        let f: Closure<OcpiCommand, string> = this.OnCommand
+        if (f != null) { result = f(c) }
+        if (result == "ACCEPTED") {
+            Ocpi.Lock()
+            this.Commands.Set(c.Id, c)
+            Ocpi.Unlock()
+        }
+        return this.ok(ctx, this.commandResponse(v, result, this.CommandTimeoutSec))
+    }
+
+    // Send the asynchronous result of an accepted command to the eMSP
+    // (2.2+: a CommandResult; 2.1.1: a CommandResponse). `result` is a
+    // 2.2 CommandResultType (ACCEPTED, REJECTED, FAILED, TIMEOUT,
+    // EVSE_OCCUPIED, EVSE_INOPERATIVE, CANCELED_RESERVATION,
+    // UNKNOWN_RESERVATION, NOT_SUPPORTED).
+    public void CompleteCommand(OcpiCommand c, string result, string message) {
+        Ocpi.Lock()
+        if (this.Commands.Has(c.Id)) { this.Commands.Remove(c.Id) }
+        Ocpi.Unlock()
+        c.Result = result
+        c.Done = true
+        let o = OcpiJson.NewObject()
+        if (Ocpi.Is211(c.Version)) {
+            OcpiJson.PutStr(o, "result", Ocpi211.ResultDown(result))
+        } else {
+            OcpiJson.PutStr(o, "result", result)
+            if (String_Length(message) > 0) {
+                let dt = OcpiJson.NewObject()
+                OcpiJson.PutStr(dt, "language", "en")
+                OcpiJson.PutStr(dt, "text", message)
+                OcpiJson.Add(o, "message", dt)
+            }
+        }
+        this.enqueue(c.Party, "POST", c.ResponseUrl, o, "command result " + c.Type)
+    }
+
+    public OcpiCommand FindCommand(string id) {
+        var c: OcpiCommand = null
+        Ocpi.Lock()
+        if (this.Commands.Has(id)) { c = this.Commands.Get(id) }
+        Ocpi.Unlock()
+        return c
+    }
+
+    public List<OcpiCommand> PendingCommands() {
+        let out = new List<OcpiCommand>()
+        Ocpi.Lock()
+        let keys: List<string> = this.Commands.Keys()
+        let n: int = keys.Count()
+        for i in 0..n { out.Add(this.Commands.Get(keys.Get(i))) }
+        Ocpi.Unlock()
+        return out
+    }
+
+    // ── sender side: publishing (store + push) ────────
+    public void stamp(JsonValue o) {
+        if (!o.Has("country_code")) { OcpiJson.PutStr(o, "country_code", this.CountryCode) }
+        if (!o.Has("party_id")) { OcpiJson.PutStr(o, "party_id", this.PartyId) }
+        if (!o.Has("last_updated")) { OcpiJson.PutStr(o, "last_updated", Ocpi.Now()) }
+    }
+
+    // Publish a Location (2.2.1 / 2.3.0 shape): store it, push it to the
+    // eMSPs' Locations receivers. "" or why it is invalid (checked
+    // against the 2.2.1 model; the server's own objects must be valid).
+    public string PutLocation(JsonValue loc) {
+        this.stamp(loc)
+        let chk: OcpiCheck = OcpiValidator.Check("2.2.1", "Location", loc, false)
+        if (!chk.Ok) { return chk.Text }
+        let id: string = OcpiJson.Str(loc, "id")
+        this.Store.Put("locations", id, Json.Encode(loc), Ocpi.ParseTime(OcpiJson.Str(loc, "last_updated")))
+        this.pushAll("locations", "PUT", "/" + this.CountryCode + "/" + this.PartyId + "/" + id, loc, "location " + id)
+        return ""
+    }
+
+    // EVSE status change: store, PATCH the eMSPs. "" or why it failed.
+    public string SetEvseStatus(string locationId, string evseUid, string status) {
+        let loc: JsonValue = this.locationJson(locationId)
+        if (loc == null) { return "unknown location " + locationId }
+        let evse: JsonValue = OcpiCpo.findIn(loc.Get("evses"), "uid", evseUid)
+        if (evse == null) { return "unknown EVSE " + evseUid }
+        let now: string = Ocpi.Now()
+        OcpiJson.PutStr(evse, "status", status)
+        OcpiJson.PutStr(evse, "last_updated", now)
+        OcpiJson.PutStr(loc, "last_updated", now)
+        this.Store.Put("locations", locationId, Json.Encode(loc), Ocpi.ParseTime(now))
+        let patch = OcpiJson.NewObject()
+        OcpiJson.PutStr(patch, "status", status)
+        OcpiJson.PutStr(patch, "last_updated", now)
+        this.pushAll("locations", "PATCH", "/" + this.CountryCode + "/" + this.PartyId + "/" + locationId + "/" + evseUid, patch, "evse " + evseUid + " " + status)
+        return ""
+    }
+
+    public string EvseStatus(string locationId, string evseUid) {
+        let loc: JsonValue = this.locationJson(locationId)
+        if (loc == null) { return "" }
+        let evse: JsonValue = OcpiCpo.findIn(loc.Get("evses"), "uid", evseUid)
+        if (evse == null) { return "" }
+        return OcpiJson.Str(evse, "status")
+    }
+
+    public string PutTariff(JsonValue t) {
+        this.stamp(t)
+        let chk: OcpiCheck = OcpiValidator.Check("2.2.1", "Tariff", t, false)
+        if (!chk.Ok) { return chk.Text }
+        let id: string = OcpiJson.Str(t, "id")
+        this.Store.Put("tariffs", id, Json.Encode(t), Ocpi.ParseTime(OcpiJson.Str(t, "last_updated")))
+        this.pushAll("tariffs", "PUT", "/" + this.CountryCode + "/" + this.PartyId + "/" + id, t, "tariff " + id)
+        return ""
+    }
+
+    // Sessions and CDRs go to the eMSP of the token (cdr_token).
+    public string PutSession(JsonValue s) {
+        this.stamp(s)
+        let chk: OcpiCheck = OcpiValidator.Check("2.2.1", "Session", s, false)
+        if (!chk.Ok) { return chk.Text }
+        let id: string = OcpiJson.Str(s, "id")
+        this.Store.Put("sessions", id, Json.Encode(s), Ocpi.ParseTime(OcpiJson.Str(s, "last_updated")))
+        let tok: JsonValue = OcpiJson.Obj(s, "cdr_token")
+        let p: OcpiParty = this.PartyOf(OcpiJson.Str(tok, "country_code"), OcpiJson.Str(tok, "party_id"))
+        if (p != null) {
+            let url: string = p.EndpointUrl("sessions", "RECEIVER")
+            if (String_Length(url) > 0) {
+                this.enqueue(p, "PUT", url + "/" + this.CountryCode + "/" + this.PartyId + "/" + id, this.convertOut("sessions", p.Version, s), "session " + id)
+            }
+        }
+        return ""
+    }
+
+    public JsonValue SessionJson(string id) {
+        let s: string = this.Store.Get("sessions", id)
+        if (String_Length(s) == 0) { return null }
+        return OcpiJson.Parse(s)
+    }
+
+    public string PutCdr(JsonValue c) {
+        this.stamp(c)
+        let chk: OcpiCheck = OcpiValidator.Check("2.2.1", "CDR", c, false)
+        if (!chk.Ok) { return chk.Text }
+        let id: string = OcpiJson.Str(c, "id")
+        this.Store.Put("cdrs", id, Json.Encode(c), Ocpi.ParseTime(OcpiJson.Str(c, "last_updated")))
+        let tok: JsonValue = OcpiJson.Obj(c, "cdr_token")
+        let p: OcpiParty = this.PartyOf(OcpiJson.Str(tok, "country_code"), OcpiJson.Str(tok, "party_id"))
+        if (p != null) {
+            let url: string = p.EndpointUrl("cdrs", "RECEIVER")
+            if (String_Length(url) > 0) {
+                this.enqueue(p, "POST", url, this.convertOut("cdrs", p.Version, c), "cdr " + id)
+            }
+        }
+        return ""
+    }
+
+    // Push to every registered party with a receiver for `module`.
+    public void pushAll(string module, string method, string suffix, JsonValue o, string what) {
+        let ps: List<OcpiParty> = this.RegisteredParties()
+        let n: int = ps.Count()
+        for i in 0..n {
+            let p: OcpiParty = ps.Get(i)
+            let url: string = p.EndpointUrl(module, "RECEIVER")
+            if (String_Length(url) > 0) {
+                var body: JsonValue = o
+                if (method == "PUT") { body = this.convertOut(module, p.Version, o) }
+                this.enqueue(p, method, url + suffix, body, what)
+            }
+        }
+    }
+
+    // ── tokens of the eMSPs (we are the client) ───────
+    // Real-time authorization of a token at its eMSP (Tokens sender
+    // interface). `locationRefs` may be null. The AuthorizationInfo
+    // (2.2.1 / 2.3.0 shape), or null when the call failed (`Why`).
+    public OcpiAuthorizationInfo Authorize(string countryCode, string partyId, string uid, string type, JsonValue locationRefs) {
+        this.Why = ""
+        let p: OcpiParty = this.PartyOf(countryCode, partyId)
+        if (p == null) {
+            this.Why = "no registered party " + countryCode + "/" + partyId
+            return null
+        }
+        let url: string = p.EndpointUrl("tokens", "SENDER")
+        if (String_Length(url) == 0) {
+            this.Why = "the party has no Tokens sender interface"
+            return null
+        }
+        var t: string = type
+        if (String_Length(t) == 0) { t = "RFID" }
+        var full: string = url + "/" + uid + "/authorize"
+        if (!Ocpi.Is211(p.Version)) { full = full + "?type=" + t }
+        let c: OcpiClient = OcpiClient.For(p, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
+        let r: OcpiResult = c.Post(full, locationRefs)
+        if (!r.Ok()) {
+            this.Why = r.Describe()
+            return null
+        }
+        return OcpiAuthorizationInfo.Of(r.Data)
+    }
+
+    // Pull the tokens of a party (GET its Tokens sender interface, every
+    // page) into the store. The number of tokens, -1 on failure (`Why`).
+    public int PullTokens(OcpiParty p) {
+        this.Why = ""
+        let url: string = p.EndpointUrl("tokens", "SENDER")
+        if (String_Length(url) == 0) {
+            this.Why = "the party has no Tokens sender interface"
+            return -1
+        }
+        let c: OcpiClient = OcpiClient.For(p, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
+        let cpo = this
+        let each = (t: JsonValue) => {
+            var tok: JsonValue = t
+            if (Ocpi.Is211(p.Version)) { tok = Ocpi211.TokenUp(t, p.CountryCode, p.PartyId) }
+            let key: string = cpo.TokenKeyOf(tok)
+            cpo.Store.Put("tokens", key, Json.Encode(tok), Ocpi.ParseTime(OcpiJson.Str(tok, "last_updated")))
+            return 0
+        }
+        let n: int = c.GetAll(url, each)
+        if (n < 0) { this.Why = c.Last.Describe() }
+        return n
+    }
+
+    // ── outbox ────────────────────────────────────────
+    public void enqueue(OcpiParty p, string method, string url, JsonValue body, string what) {
+        let job = new OcpiPush()
+        job.Party = p
+        job.Method = method
+        job.Url = url
+        job.Body = body
+        job.What = what
+        Ocpi.Lock()
+        this.Outbox.Add(job)
+        Ocpi.Unlock()
+    }
+
+    public int OutboxSize() {
+        Ocpi.Lock()
+        let n: int = this.Outbox.Count()
+        Ocpi.Unlock()
+        return n
+    }
+
+    // Send what is waiting (the outbox thread calls this in a loop).
+    public int FlushOutbox() {
+        Ocpi.Lock()
+        let jobs: List<OcpiPush> = this.Outbox
+        this.Outbox = new List<OcpiPush>()
+        this.OutboxBusy = jobs.Count() > 0
+        Ocpi.Unlock()
+        let n: int = jobs.Count()
+        for i in 0..n {
+            let j: OcpiPush = jobs.Get(i)
+            let c: OcpiClient = OcpiClient.For(j.Party, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
+            let r: OcpiResult = c.Call(j.Method, j.Url, j.Body)
+            if (r.Ok()) {
+                this.PushesSent = this.PushesSent + 1
+            } else {
+                this.PushesFailed = this.PushesFailed + 1
+                this.LastPushError = j.What + ": " + r.Describe()
+                this.Log("push failed: " + this.LastPushError)
+            }
+        }
+        Ocpi.Lock()
+        this.OutboxBusy = false
+        Ocpi.Unlock()
+        return n
+    }
+
+    // Wait until the outbox is empty and idle (tests, shutdown).
+    public bool WaitOutbox(int timeoutMs) {
+        let end: int = Ocpi.MonoMs() + timeoutMs
+        while (Ocpi.MonoMs() < end) {
+            Ocpi.Lock()
+            let idle: bool = this.Outbox.Count() == 0 && !this.OutboxBusy
+            Ocpi.Unlock()
+            if (idle) { return true }
+            Ocpi.SleepMs(10)
+        }
+        return false
+    }
+
+    public void StartOutbox() {
+        if (this.OutboxRunning) { return }
+        this.OutboxRunning = true
+        let cpo = this
+        let loop = (arg: int) => {
+            while (cpo.OutboxRunning) {
+                if (cpo.FlushOutbox() == 0) { Ocpi.SleepMs(20) }
+            }
+            return 0
+        }
+        Threading.ThreadSpawn(loop, 0)
+    }
+
+    // ── the HTTP application ──────────────────────────
+    // Routes under the path of BaseUrl ("/ocpi" for http://host/ocpi).
+    public string basePath() {
+        let u: string = this.BaseUrl
+        let s: int = String_IndexOf(u, "://")
+        if (s < 0) { return u }
+        let rest: string = String_Substring(u, s + 3, -1)
+        let slash: int = String_IndexOf(rest, "/")
+        if (slash < 0) { return "" }
+        return String_Substring(rest, slash, -1)
+    }
+
+    public WebApp App() {
+        let app = new WebApp()
+        this.Mount(app)
+        return app
+    }
+
+    public void Mount(WebApp app) {
+        let cpo = this
+        let b: string = this.basePath()
+        app.Get(b + "/versions", (ctx: WebContext) => { return cpo.hVersions(ctx) })
+        app.Get(b + "/:v", (ctx: WebContext) => { return cpo.hDetails(ctx) })
+        app.Get(b + "/:v/credentials", (ctx: WebContext) => { return cpo.hCredentialsGet(ctx) })
+        app.Post(b + "/:v/credentials", (ctx: WebContext) => { return cpo.hCredentialsPost(ctx) })
+        app.Put(b + "/:v/credentials", (ctx: WebContext) => { return cpo.hCredentialsPut(ctx) })
+        app.Delete(b + "/:v/credentials", (ctx: WebContext) => { return cpo.hCredentialsDelete(ctx) })
+        app.Get(b + "/:v/locations", (ctx: WebContext) => { return cpo.hList(ctx, "locations") })
+        app.Get(b + "/:v/locations/:loc", (ctx: WebContext) => { return cpo.hLocation(ctx, 0) })
+        app.Get(b + "/:v/locations/:loc/:evse", (ctx: WebContext) => { return cpo.hLocation(ctx, 1) })
+        app.Get(b + "/:v/locations/:loc/:evse/:con", (ctx: WebContext) => { return cpo.hLocation(ctx, 2) })
+        app.Get(b + "/:v/sessions", (ctx: WebContext) => { return cpo.hList(ctx, "sessions") })
+        app.Get(b + "/:v/cdrs", (ctx: WebContext) => { return cpo.hList(ctx, "cdrs") })
+        app.Get(b + "/:v/tariffs", (ctx: WebContext) => { return cpo.hList(ctx, "tariffs") })
+        app.Get(b + "/:v/tokens/:cc/:pid/:uid", (ctx: WebContext) => { return cpo.hTokenGet(ctx) })
+        app.Put(b + "/:v/tokens/:cc/:pid/:uid", (ctx: WebContext) => { return cpo.hTokenPut(ctx) })
+        app.Patch(b + "/:v/tokens/:cc/:pid/:uid", (ctx: WebContext) => { return cpo.hTokenPatch(ctx) })
+        app.Post(b + "/:v/commands/:cmd", (ctx: WebContext) => { return cpo.hCommand(ctx) })
+    }
+
+    // Serve on `port` (one thread per connection) with the outbox
+    // thread running. Blocks.
+    public int Serve(int port) {
+        return this.ServeApp(this.App(), port)
+    }
+
+    public int ServeApp(WebApp app, int port) {
+        this.StartOutbox()
+        return app.ServeMt(port)
+    }
+}

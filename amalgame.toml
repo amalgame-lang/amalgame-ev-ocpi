@@ -1,0 +1,119 @@
+# Package manifest — amalgame-ev-ocpi
+#
+# OCPI (Open Charge Point Interface) 2.1.1, 2.2.1 and 2.3.0 for the
+# charge point operator (CPO) role: the roaming interface between a
+# CPO and eMobility service providers (eMSPs) or a hub. Versions and
+# credentials handshake, Locations, Sessions, CDRs and Tariffs
+# (sender), Tokens and Commands (receiver), typed objects and
+# validation generated from the specification's data model.
+#
+# Installation (once published):
+#
+#   amc package add github.com/amalgame-lang/amalgame-ev-ocpi@v0.1.0
+
+[package]
+name              = "amalgame-ev-ocpi"
+version           = "0.1.0"
+license           = "Apache-2.0"
+description       = "v0.1.0: OCPI 2.1.1, 2.2.1 and 2.3.0, CPO role — versions and credentials handshake (tokens A/B/C, both directions, update and unregister), response envelope and status codes, pagination (Link, X-Total-Count, X-Limit), Locations / Sessions / CDRs / Tariffs sender (pull and push), Tokens receiver with real-time authorization, Commands receiver with asynchronous results, typed objects and validation generated from the OCPI data model, a storage interface with in-memory and PostgreSQL stores, built on Mosaic and the net-http client."
+authors           = ["Bastien Mouget"]
+required-amalgame = ">=0.9.5"
+schema-version    = 1
+
+[dependencies]
+amalgame-web       = ">=0.44.0"
+amalgame-net-http  = ">=0.35.0"
+amalgame-threading = ">=0.1.1"
+
+[stdlib]
+classes   = [
+    "Ocpi",
+    "OcpiJson",
+    "OcpiCheck",
+    "OcpiValidator",
+    "Ocpi211",
+    "OcpiDoc",
+    "OcpiQuery",
+    "OcpiPage",
+    "OcpiStore",
+    "OcpiParty",
+    "OcpiResult",
+    "OcpiClient",
+    "OcpiCommand",
+    "OcpiPush",
+    "OcpiCpo",
+    # BEGIN GENERATED CLASSES (tools/gen.py)
+    "OcpiChargingProfilePeriod",
+    "OcpiChargingProfile",
+    "OcpiActiveChargingProfile",
+    "OcpiActiveChargingProfileResult",
+    "OcpiDisplayText",
+    "OcpiAdditionalGeoLocation",
+    "OcpiEnergyContract",
+    "OcpiToken",
+    "OcpiLocationReferences",
+    "OcpiAuthorizationInfo",
+    "OcpiImage",
+    "OcpiBusinessDetails",
+    "OcpiCdrToken",
+    "OcpiGeoLocation",
+    "OcpiCdrLocation",
+    "OcpiTaxAmount",
+    "OcpiPrice",
+    "OcpiPriceComponent",
+    "OcpiTariffRestrictions",
+    "OcpiTariffElement",
+    "OcpiEnergySource",
+    "OcpiEnvironmentalImpact",
+    "OcpiEnergyMix",
+    "OcpiTariff",
+    "OcpiCdrDimension",
+    "OcpiChargingPeriod",
+    "OcpiSignedValue",
+    "OcpiSignedData",
+    "OcpiCDR",
+    "OcpiCancelReservation",
+    "OcpiChargingPreferences",
+    "OcpiChargingProfileResponse",
+    "OcpiChargingProfileResult",
+    "OcpiClearProfileResult",
+    "OcpiCommandResponse",
+    "OcpiCommandResult",
+    "OcpiConnector",
+    "OcpiCredentialsRole",
+    "OcpiCredentials",
+    "OcpiStatusSchedule",
+    "OcpiEVSEParking",
+    "OcpiEVSE",
+    "OcpiEndpoint",
+    "OcpiExceptionalPeriod",
+    "OcpiRegularHours",
+    "OcpiHours",
+    "OcpiPublishTokenType",
+    "OcpiLocation",
+    "OcpiParking",
+    "OcpiPriceLimit",
+    "OcpiReserveNow",
+    "OcpiSession",
+    "OcpiSetChargingProfile",
+    "OcpiStartSession",
+    "OcpiStopSession",
+    "OcpiUnlockConnector",
+    "OcpiVersion",
+    # END GENERATED CLASSES
+]
+header    = "runtime/Amalgame_Ev_Ocpi.h"
+namespace = "Amalgame.Ev.Ocpi"
+facade    = "facade.am"
+# Order matters for cross-file references.
+sources   = [
+    "ocpi_json.am",
+    "gen/model.am",
+    "validate.am",
+    "convert.am",
+    "store.am",
+    "party.am",
+    "client.am",
+    "cpo.am",
+]
+libs      = []
