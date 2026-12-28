@@ -7,7 +7,7 @@
 # (sender), Tokens and Commands (receiver), typed objects and
 # validation generated from the specification's data model.
 #
-# Installation (once published):
+# Installation:
 #
 #   amc package add github.com/amalgame-lang/amalgame-ev-ocpi@v0.1.0
 

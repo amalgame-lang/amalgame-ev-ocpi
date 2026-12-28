@@ -10,6 +10,12 @@ their remote commands.
 Built on Mosaic (`amalgame-web`) for the server and on the net-http client
 (HTTPS) for the calls to the other parties.
 
+## Installation
+
+```
+amc package add github.com/amalgame-lang/amalgame-ev-ocpi@v0.1.0
+```
+
 ```amalgame
 import Amalgame.Ev.Ocpi
 
