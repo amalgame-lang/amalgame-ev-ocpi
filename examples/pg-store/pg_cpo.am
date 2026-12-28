@@ -117,6 +117,31 @@ public class Program {
         return l.Raw
     }
 
+    // A demo CDR for the eMSP `cc`/`pid` (OCPI_DEMO_CDR_FOR=cc/pid): its
+    // push is kept in the store until delivered.
+    public static JsonValue DemoCdr(string cc, string pid) {
+        let now: string = Ocpi.Now()
+        let t = new OcpiCdrToken()
+        t.SetCountryCode(cc).SetPartyId(pid).SetUid("DEMO-TOKEN").SetType("RFID").SetContractId(cc + "-" + pid + "-DEMO")
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let cl = new OcpiCdrLocation()
+        cl.SetId("DEMO-1").SetAddress("1 rue de Rivoli").SetCity("Paris").SetCountry("FRA").SetCoordinates(g)
+        cl.SetEvseUid("DEMO-EVSE-1").SetEvseId("FR*AMA*EDEMO1").SetConnectorId("1")
+        cl.SetConnectorStandard("IEC_62196_T2").SetConnectorFormat("SOCKET").SetConnectorPowerType("AC_3_PHASE")
+        let d = new OcpiCdrDimension()
+        d.SetType("ENERGY").SetVolume(10.0)
+        let p = new OcpiChargingPeriod()
+        p.SetStartDateTime(now).AddDimensions(d)
+        let tc = new OcpiPrice()
+        tc.SetExclVat(2.5).SetInclVat(3.0)
+        let c = new OcpiCDR()
+        c.SetId("DEMO-CDR-1").SetStartDateTime(now).SetEndDateTime(now).SetCdrToken(t).SetAuthMethod("WHITELIST")
+        c.SetCdrLocation(cl).SetCurrency("EUR").AddChargingPeriods(p).SetTotalCost(tc).SetTotalEnergy(10.0)
+        c.SetTotalTime(1.0).SetLastUpdated(now)
+        return c.Raw
+    }
+
     public static void Main(string[] args) {
         let port: int = String_ToInt(Program.EnvOr("OCPI_PORT", "8080"))
         let url: string = Program.EnvOr("OCPI_URL", "http://127.0.0.1:" + String_FromInt(port) + "/ocpi")
@@ -135,6 +160,8 @@ public class Program {
         cpo.WithStore(pg.Store())
         let n: int = cpo.LoadParties()
         Console.WriteLine("parties loaded: " + String_FromInt(n))
+        // CDR pushes not yet delivered before the last stop
+        Console.WriteLine("outbox loaded: " + String_FromInt(cpo.LoadOutbox()))
         let tokenA: string = Env_Get("OCPI_TOKEN_A")
         // token A only until a first party is registered (it would be valid
         // again at every restart otherwise)
@@ -142,6 +169,12 @@ public class Program {
         if (cpo.Store.All("locations").Total == 0) {
             let err: string = cpo.PutLocation(Program.DemoLocation())
             if (err != "") { Console.WriteLine("demo location: " + err) }
+        }
+        let demo: string = Env_Get("OCPI_DEMO_CDR_FOR")
+        if (demo != "") {
+            let parts: List<string> = String_Split(demo, "/")
+            let err: string = cpo.PutCdr(Program.DemoCdr(parts.Get(0), parts.Get(1)))
+            if (err != "") { Console.WriteLine("demo cdr: " + err) }
         }
         cpo.WithCommandHandler((c: OcpiCommand) => {
             Console.WriteLine("command " + c.Type + " from " + c.Party.CountryCode + "/" + c.Party.PartyId)

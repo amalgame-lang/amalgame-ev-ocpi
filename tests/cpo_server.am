@@ -12,6 +12,27 @@ import Amalgame.Web
 import Amalgame.Threading
 import Amalgame.Ev.Ocpi
 
+// (a separate class: with amc 0.9.5 a lambda cannot call a static
+// method of its own enclosing class)
+public class Fx {
+    public Fx() {}
+
+    public static int DelayOf(string uid) {
+        if (uid == "LATE") { return 2500 }
+        return 100
+    }
+
+    public static JsonValue Active(int duration, float limit) {
+        let per = new OcpiChargingProfilePeriod()
+        per.SetStartPeriod(0).SetLimit(limit)
+        let cp = new OcpiChargingProfile()
+        cp.SetChargingRateUnit("A").SetDuration(duration).AddChargingProfilePeriod(per)
+        let a = new OcpiActiveChargingProfile()
+        a.SetStartDateTime(Ocpi.Now()).SetChargingProfile(cp)
+        return a.Raw
+    }
+}
+
 public class Program {
     public static JsonValue Loc(int i, string now) {
         let si: string = String_FromInt(i)
@@ -83,6 +104,17 @@ public class Program {
         return c.Raw
     }
 
+    public static JsonValue PushJson(OcpiPush j) {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "id", j.Id)
+        OcpiJson.PutStr(o, "what", j.What)
+        OcpiJson.PutStr(o, "kind", j.Kind)
+        OcpiJson.PutInt(o, "attempts", j.Attempts)
+        OcpiJson.PutBool(o, "failed", j.Failed)
+        OcpiJson.PutStr(o, "last_error", j.LastError)
+        return o
+    }
+
     public static HttpResponse J(string s) { return HttpResponse.New().Json(s) }
 
     public static HttpResponse Err(string e) {
@@ -95,11 +127,16 @@ public class Program {
         let port: int = String_ToInt(Args_Get(1))
         let base: string = "http://127.0.0.1:" + String_FromInt(port) + "/ocpi"
         let cpo: OcpiCpo = OcpiCpo.New("FR", "AMA", "Amalgame Test CPO", base)
-        cpo.WithMaxLimit(3).WithClientTimeoutMs(5000)
+        cpo.WithMaxLimit(3).WithClientTimeoutMs(5000).WithPushRetry(4, 200, 1000)
+        cpo.WithLog((s: string) => {
+            Console.WriteLine(String_FromInt(Ocpi.MonoMs()) + " ocpi: " + s)
+            return 0
+        })
         cpo.AllowTokenA("TOKEN-A-1", "eMSP 1")
         cpo.AllowTokenA("TOKEN-A-2", "eMSP 2")
         cpo.AllowTokenA("TOKEN-A-3", "eMSP 3")
         cpo.AllowTokenA("TOKEN-A-4", "eMSP 4")
+        cpo.AllowTokenA("TOKEN-A-5", "eMSP 5")
 
         // seed: 7 locations, 2 tariffs, 5 sessions, 4 CDRs, last_updated
         // one day apart so date_from / date_to select a range
@@ -123,11 +160,17 @@ public class Program {
         }
 
         // commands: accepted (but STOP_SESSION of an unknown session),
-        // completed 100 ms later on another thread
+        // completed 100 ms later on another thread; token SILENT: never
+        // completed (TIMEOUT after 1 s); token LATE: completed after its
+        // 1 s timeout (the late result is not sent)
         let handler = (c: OcpiCommand) => {
             if (c.Type == "STOP_SESSION" && cpo.SessionJson(c.SessionId()) == null) { return "REJECTED" }
+            let uid: string = c.Token().Uid()
+            if (uid == "SILENT" || uid == "LATE") { c.TimeoutSec = 1 }
+            if (uid == "SILENT") { return "ACCEPTED" }
+            let delay: int = Fx.DelayOf(uid)
             let later = (a: int) => {
-                Ocpi.SleepMs(100)
+                Ocpi.SleepMs(delay)
                 var result: string = "ACCEPTED"
                 if (c.Type == "UNLOCK_CONNECTOR") { result = "FAILED" }
                 cpo.CompleteCommand(c, result, "done by the test CPO")
@@ -137,6 +180,36 @@ public class Program {
             return "ACCEPTED"
         }
         cpo.WithCommandHandler(handler)
+
+        // charging profiles: accepted, the result 100 ms later (REJECTED
+        // for a profile whose first limit is 0); sessions *-SILENT: never
+        // completed, 1 s timeout
+        let profiles = (r: OcpiProfileRequest) => {
+            // (named here: amc 0.9.6 does not pass a variable captured only
+            // by the inner lambda through the outer one)
+            let me: OcpiCpo = cpo
+            if (String_EndsWith(r.SessionId, "-SILENT")) {
+                r.TimeoutSec = 1
+                return "ACCEPTED"
+            }
+            let later = (a: int) => {
+                Ocpi.SleepMs(100)
+                if (r.Type == "ActiveChargingProfile") {
+                    me.CompleteChargingProfile(r, "ACCEPTED", Fx.Active(r.Duration, 16.0))
+                } else {
+                    var result: string = "ACCEPTED"
+                    if (r.Type == "SetChargingProfile") {
+                        let per: JsonValue = OcpiJson.At(r.ChargingProfile().Raw, "charging_profile_period", 0)
+                        if (per.IsObject() && OcpiJson.Num(per, "limit") == 0.0) { result = "REJECTED" }
+                    }
+                    me.CompleteChargingProfile(r, result, null)
+                }
+                return 0
+            }
+            Threading.ThreadSpawn(later, 0)
+            return "ACCEPTED"
+        }
+        cpo.WithChargingProfileHandler(profiles)
 
         let app: WebApp = cpo.App()
         app.Post("/admin/register", (ctx: WebContext) => {
@@ -206,8 +279,41 @@ public class Program {
             OcpiJson.PutBool(o, "idle", cpo.WaitOutbox(8000))
             return Program.J(Json.Encode(o))
         })
+        app.Post("/admin/active-profile", (ctx: WebContext) => {
+            return Program.Err(cpo.PushActiveChargingProfile(ctx.QueryParam("session"), Fx.Active(600, 10.0)))
+        })
+        app.Get("/admin/pushes", (ctx: WebContext) => {
+            let o = OcpiJson.NewObject()
+            let pa = OcpiJson.NewArray()
+            let pl: List<OcpiPush> = cpo.PendingPushes()
+            let pn: int = pl.Count()
+            for i in 0..pn { pa.AppendItem(Program.PushJson(pl.Get(i))) }
+            let fa = OcpiJson.NewArray()
+            let fl: List<OcpiPush> = cpo.FailedPushes()
+            let fn: int = fl.Count()
+            for i in 0..fn { fa.AppendItem(Program.PushJson(fl.Get(i))) }
+            OcpiJson.Put(o, "pending", pa)
+            OcpiJson.Put(o, "failed", fa)
+            return Program.J(Json.Encode(o))
+        })
+        app.Post("/admin/retry", (ctx: WebContext) => {
+            var e: string = ""
+            if (!cpo.RetryPush(ctx.QueryParam("id"))) { e = "no such failed push" }
+            return Program.Err(e)
+        })
+        app.Post("/admin/expire", (ctx: WebContext) => {
+            var e: string = ""
+            if (!cpo.ExpirePush(ctx.QueryParam("id"))) { e = "no such push" }
+            return Program.Err(e)
+        })
         app.Get("/admin/stats", (ctx: WebContext) => {
             let o = OcpiJson.NewObject()
+            OcpiJson.PutInt(o, "push_retries", cpo.PushRetries)
+            OcpiJson.PutInt(o, "pushes_expired", cpo.PushesExpired)
+            OcpiJson.PutInt(o, "commands_timed_out", cpo.CommandsTimedOut)
+            OcpiJson.PutInt(o, "profiles_timed_out", cpo.ProfilesTimedOut)
+            OcpiJson.PutInt(o, "pending_profiles", cpo.PendingChargingProfiles().Count())
+            OcpiJson.PutInt(o, "outbox", cpo.OutboxSize())
             OcpiJson.PutInt(o, "pushes_sent", cpo.PushesSent)
             OcpiJson.PutInt(o, "pushes_failed", cpo.PushesFailed)
             OcpiJson.PutStr(o, "last_push_error", cpo.LastPushError)
