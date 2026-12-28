@@ -20,8 +20,8 @@ PORT, EPORT, BIN = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 CPO = "http://127.0.0.1:%d" % PORT
 
 
-def start(token_a):
-    env = dict(os.environ, OCPI_PORT=str(PORT), OCPI_TOKEN_A=token_a)
+def start(token_a, **extra):
+    env = dict(os.environ, OCPI_PORT=str(PORT), OCPI_TOKEN_A=token_a, **extra)
     p = subprocess.Popen([BIN], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     end = time.time() + 20
     while time.time() < end:
@@ -73,6 +73,26 @@ def main():
     check("[pg] token A stays used after a restart", st == 401, st)
     st, hd, env = http("GET", CPO + "/ocpi/%s/locations" % v, c, v)
     check("[pg] no second demo location", st == 200 and hd.get("X-Total-Count") == "1", (st, dict(hd)))
+
+    # a CDR pushed while the eMSP is down survives a restart of the CPO
+    e.stop()
+    out = stop(p)
+    p = start(a, OCPI_DEMO_CDR_FOR="NL/PGE")
+    time.sleep(1.0)
+    out = stop(p)
+    check("[pg] CDR push failed while the eMSP is down", "push failed" in out and "DEMO-CDR-1" in out, out)
+    e.start()
+    p = start(a)
+    got = e.wait_for("POST", "/%s/cdrs" % v, timeout=8.0)
+    check("[pg] CDR push loaded after the restart and delivered", got and got[0][3]["id"] == "DEMO-CDR-1", got)
+    time.sleep(0.5)
+    out = stop(p)
+    check("[pg] outbox loaded: 1", "outbox loaded: 1" in out, out)
+    p = start(a)
+    time.sleep(0.5)
+    check("[pg] delivered push removed from the store", "outbox loaded: 0" in stop(p) and len(e.received("POST", "/cdrs")) == 1,
+          len(e.received("POST", "/cdrs")))
+    p = start(a)
     st, _, env = http("DELETE", CPO + "/ocpi/%s/credentials" % v, c, v)
     check("[pg] unregister", st == 200, (st, env))
     out = stop(p)

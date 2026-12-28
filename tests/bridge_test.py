@@ -35,13 +35,15 @@ def frame(op, data):
 
 
 class Station:
-    """OCPP 1.6 station: answers every CSMS call with Accepted."""
+    """OCPP 1.6 station: answers every CSMS call with Accepted (or with
+    replies[action])."""
 
     def __init__(self, sid):
         self.sid = sid
         self.seq = 0
         self.waiting = {}
         self.calls = []
+        self.replies = {}
 
     async def connect(self):
         self.r, self.w = await asyncio.open_connection("127.0.0.1", OCPP)
@@ -72,7 +74,7 @@ class Station:
             j = json.loads(d.decode())
             if j[0] == 2:
                 self.calls.append((j[2], j[3]))
-                self.w.write(frame(1, json.dumps([3, j[1], {"status": "Accepted"}]).encode()))
+                self.w.write(frame(1, json.dumps([3, j[1], self.replies.get(j[2], {"status": "Accepted"})]).encode()))
             elif j[1] in self.waiting:
                 self.waiting.pop(j[1]).set_result(j)
 
@@ -87,12 +89,12 @@ class Station:
         except asyncio.TimeoutError:
             return None
 
-    async def wait_call(self, action, timeout=5.0):
+    async def wait_call(self, action, timeout=5.0, nth=1):
         end = time.time() + timeout
         while time.time() < end:
-            for a, p in self.calls:
-                if a == action:
-                    return p
+            got = [p for a, p in self.calls if a == action]
+            if len(got) >= nth:
+                return got[nth - 1]
             await asyncio.sleep(0.05)
         return None
 
@@ -146,6 +148,7 @@ async def scenario():
             break
         time.sleep(0.05)
     check("[bridge] MeterValues -> Session kwh", kwh == 6.5)
+    await profiles_and_reservations(e, s, c, tx)
 
     # OCPI command -> OCPP call -> async result
     cid = uuid.uuid4().hex[:8]
@@ -182,6 +185,93 @@ async def scenario():
                        "evse_uid": "CP2-1", "connector_id": "1"})
     check("[bridge] command for an unknown location -> 404 / 2003", st == 404 and env["status_code"] == 2003, (st, env))
     check("[bridge] no bad Authorization from the CPO", not e.bad_auth, e.bad_auth)
+
+
+async def result_of(e, cid, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end and cid not in e.results:
+        await asyncio.sleep(0.05)
+    return e.results.get(cid)
+
+
+async def profiles_and_reservations(e, s, c, tx):
+    """OCPI ChargingProfiles and reservations -> OCPP 1.6 calls."""
+    sid = "CP1-%d" % tx
+    purl = CPO + "/ocpi/%s/chargingprofiles/%s" % (V, sid)
+
+    def cb():
+        cid = uuid.uuid4().hex[:8]
+        return cid, "%s/%s/cb/%s" % (e.base, V, cid)
+
+    cid, u = cb()
+    st, _, env = http("PUT", purl, c, V, {"response_url": u, "charging_profile": {
+        "charging_rate_unit": "A", "min_charging_rate": 6.0,
+        "charging_profile_period": [{"start_period": 0, "limit": 16.0}, {"start_period": 1800, "limit": 8.0}]}})
+    check("[bridge] SetChargingProfile accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    p = await s.wait_call("SetChargingProfile")
+    cp = (p or {}).get("csChargingProfiles", {})
+    sch = cp.get("chargingSchedule", {})
+    check("[bridge] station gets SetChargingProfile (TxProfile of the transaction)", p and p.get("connectorId") == 1
+          and cp.get("transactionId") == tx and cp.get("chargingProfilePurpose") == "TxProfile"
+          and cp.get("chargingProfileKind") == "Relative" and sch.get("chargingRateUnit") == "A"
+          and sch.get("minChargingRate") == 6.0
+          and sch.get("chargingSchedulePeriod") == [{"startPeriod": 0, "limit": 16.0}, {"startPeriod": 1800, "limit": 8.0}], p)
+    r = await result_of(e, cid)
+    check("[bridge] ChargingProfileResult ACCEPTED from the station's answer", r == {"result": "ACCEPTED"}, r)
+
+    s.replies["GetCompositeSchedule"] = {"status": "Accepted", "connectorId": 1, "scheduleStart": now(),
+                                         "chargingSchedule": {"duration": 900, "chargingRateUnit": "A",
+                                                              "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 13.5}]}}
+    cid, u = cb()
+    st, _, env = http("GET", purl + "?duration=900&response_url=" + T.urllib.parse.quote(u, safe=""), c, V)
+    check("[bridge] GET ActiveChargingProfile accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    p = await s.wait_call("GetCompositeSchedule")
+    check("[bridge] station gets GetCompositeSchedule", p == {"duration": 900, "connectorId": 1}, p)
+    r = await result_of(e, cid) or {}
+    prof = r.get("profile", {})
+    check("[bridge] composite schedule -> ActiveChargingProfile", r.get("result") == "ACCEPTED" and prof.get("start_date_time")
+          and prof.get("charging_profile", {}).get("charging_profile_period") == [{"start_period": 0, "limit": 13.5}]
+          and prof["charging_profile"].get("duration") == 900, r)
+
+    cid, u = cb()
+    st, _, env = http("DELETE", purl + "?response_url=" + T.urllib.parse.quote(u, safe=""), c, V)
+    check("[bridge] ClearProfile accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    p = await s.wait_call("ClearChargingProfile")
+    check("[bridge] station gets ClearChargingProfile of that profile", p == {"id": cp.get("chargingProfileId")}, p)
+    s.replies["ClearChargingProfile"] = {"status": "Unknown"}
+    r = await result_of(e, cid)
+    check("[bridge] ClearProfileResult ACCEPTED", r == {"result": "ACCEPTED"}, r)
+    cid, u = cb()
+    http("DELETE", purl + "?response_url=" + T.urllib.parse.quote(u, safe=""), c, V)
+    r = await result_of(e, cid)
+    check("[bridge] station answers Unknown -> ClearProfileResult UNKNOWN", r == {"result": "UNKNOWN"}, r)
+
+    # reservations
+    curl = CPO + "/ocpi/%s/commands/" % V
+    cid, u = cb()
+    st, _, env = http("POST", curl + "RESERVE_NOW", c, V, {"response_url": u, "token": e.token_obj("TAG1", True),
+                      "expiry_date": "2026-12-31T10:00:00Z", "reservation_id": "RES-1", "location_id": "LOC-CP1", "evse_uid": "CP1-1"})
+    check("[bridge] RESERVE_NOW accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    p = await s.wait_call("ReserveNow")
+    check("[bridge] station gets ReserveNow", p and p.get("connectorId") == 1 and p.get("idTag") == "TAG1"
+          and p.get("expiryDate") == "2026-12-31T10:00:00Z" and isinstance(p.get("reservationId"), int), p)
+    check("[bridge] RESERVE_NOW result ACCEPTED", (await result_of(e, cid) or {}).get("result") == "ACCEPTED")
+    cid, u = cb()
+    st, _, env = http("POST", curl + "CANCEL_RESERVATION", c, V, {"response_url": u, "reservation_id": "RES-1"})
+    check("[bridge] CANCEL_RESERVATION accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    q = await s.wait_call("CancelReservation")
+    check("[bridge] station gets CancelReservation with the same id", q and p and q == {"reservationId": p.get("reservationId")}, q)
+    check("[bridge] CANCEL_RESERVATION result ACCEPTED", (await result_of(e, cid) or {}).get("result") == "ACCEPTED")
+    cid, u = cb()
+    http("POST", curl + "CANCEL_RESERVATION", c, V, {"response_url": u, "reservation_id": "RES-NOPE"})
+    check("[bridge] unknown reservation -> UNKNOWN_RESERVATION", (await result_of(e, cid) or {}).get("result") == "UNKNOWN_RESERVATION")
+    s.replies["ReserveNow"] = {"status": "Occupied"}
+    cid, u = cb()
+    http("POST", curl + "RESERVE_NOW", c, V, {"response_url": u, "token": e.token_obj("TAG1", True),
+         "expiry_date": "2026-12-31T10:00:00Z", "reservation_id": "7", "location_id": "LOC-CP1", "evse_uid": "CP1-1"})
+    p = await s.wait_call("ReserveNow", nth=2)
+    check("[bridge] numeric reservation id kept", p and p.get("reservationId") == 7, p)
+    check("[bridge] station Occupied -> EVSE_OCCUPIED", (await result_of(e, cid) or {}).get("result") == "EVSE_OCCUPIED")
 
 
 def main():

@@ -165,6 +165,42 @@ public class Program {
         let back: OcpiParty = OcpiParty.FromJson(party.ToJson())
         T.Check("party round trip", back.IncomingToken == "in" && back.Is("fr", "ama") && back.EndpointUrl("locations", "RECEIVER") == "http://e/locations")
 
+        // ── outbox: persisted push, retry policy
+        let job = new OcpiPush()
+        job.Id = "J1"
+        job.ToCountry = "NL"
+        job.ToParty = "EMS"
+        job.Method = "POST"
+        job.Url = "http://e/cdrs"
+        job.Body = T.P("{\"id\":\"CDR-1\"}")
+        job.What = "cdr CDR-1"
+        job.Kind = "cdrs"
+        job.Attempts = 3
+        job.Failed = true
+        let jb: OcpiPush = OcpiPush.FromJson(job.ToJson())
+        T.Check("push round trip", jb.Id == "J1" && jb.ToParty == "EMS" && jb.Kind == "cdrs" && jb.Attempts == 3
+                && jb.Failed && jb.Persist && OcpiJson.Str(jb.Body, "id") == "CDR-1")
+        let rr = new OcpiResult()
+        T.Check("retryable: no answer", OcpiCpo.Retryable(rr))
+        rr.HttpStatus = 503
+        T.Check("retryable: HTTP 503", OcpiCpo.Retryable(rr))
+        rr.HttpStatus = 400
+        rr.StatusCode = 2001
+        T.Check("not retryable: 400 / 2001", !OcpiCpo.Retryable(rr))
+        rr.HttpStatus = 200
+        rr.StatusCode = 3000
+        T.Check("retryable: 200 / 3000", OcpiCpo.Retryable(rr))
+        rr.StatusCode = 2000
+        T.Check("not retryable: 200 / 2000", !OcpiCpo.Retryable(rr))
+        let bc: OcpiCpo = OcpiCpo.New("FR", "AMA", "x", "http://h/ocpi").WithPushRetry(5, 100, 700)
+        T.Check("backoff doubles up to the maximum", bc.RetryDelayMs(1) == 100 && bc.RetryDelayMs(2) == 200
+                && bc.RetryDelayMs(3) == 400 && bc.RetryDelayMs(4) == 700 && bc.RetryDelayMs(9) == 700)
+        let sp = T.P("{\"charging_profile\":{\"charging_rate_unit\":\"W\",\"charging_profile_period\":[{\"start_period\":0,\"limit\":11000}]},\"response_url\":\"http://e/r\"}")
+        T.Check("SetChargingProfile valid", OcpiValidator.Check("2.2.1", "SetChargingProfile", sp, false).Ok)
+        let sp2 = T.P("{\"charging_profile\":{\"charging_rate_unit\":\"V\"},\"response_url\":\"http://e/r\"}")
+        T.Check("SetChargingProfile bad unit", !OcpiValidator.Check("2.3.0", "SetChargingProfile", sp2, false).Ok)
+        T.Check("no ChargingProfiles in 2.1.1", !OcpiValidator.HasObject("2.1.1", "SetChargingProfile"))
+
         Console.WriteLine("unit tests done")
     }
 }

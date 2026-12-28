@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -101,6 +102,7 @@ class Emsp:
         for i in range(5):
             self.tokens.append(self.token_obj("T-%d" % i, valid=True))
         self.lock = threading.Lock()
+        self.reject = set()           # modules answered with 400 / 2001 (permanent error)
         emsp = self
 
         class H(BaseHTTPRequestHandler):
@@ -162,8 +164,18 @@ class Emsp:
             def do_DELETE(self):
                 self.handle_any("DELETE")
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", port), H)
+        self.handler = H
+        self.start()
+
+    def start(self):
+        """(Re)start listening: the eMSP comes back up."""
+        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), self.handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        """Stop listening: the eMSP is down (connection refused)."""
+        self.server.shutdown()
+        self.server.server_close()
 
     def base_path(self):
         return "/emsp"
@@ -180,8 +192,11 @@ class Emsp:
 
     def endpoints(self, v):
         eps = []
-        for ident, role in (("credentials", "RECEIVER"), ("locations", "RECEIVER"), ("sessions", "RECEIVER"),
-                            ("cdrs", "RECEIVER"), ("tokens", "SENDER"), ("commands", "SENDER")):
+        mods = [("credentials", "RECEIVER"), ("locations", "RECEIVER"), ("sessions", "RECEIVER"),
+                ("cdrs", "RECEIVER"), ("tokens", "SENDER"), ("commands", "SENDER")]
+        if v != "2.1.1":
+            mods.append(("chargingprofiles", "SENDER"))
+        for ident, role in mods:
             e = {"identifier": ident, "url": "%s/%s/%s" % (self.base, v, ident)}
             if v != "2.1.1":
                 e["role"] = role
@@ -213,7 +228,9 @@ class Emsp:
                 with self.lock:
                     self.results[parts[3]] = body
                 return h.reply(200, 1000)
-            if mod in ("locations", "sessions", "cdrs"):
+            if mod in self.reject:
+                return h.reply(400, 2001)
+            if mod in ("locations", "sessions", "cdrs", "chargingprofiles"):
                 return h.reply(200, 1000)
             if mod == "tokens":
                 if method == "GET" and len(parts) == 3:
@@ -310,13 +327,16 @@ def scenario(v, idx, token_a):
     st, _, env = http("GET", CPO + "/ocpi/" + v, token_a, v)
     eps = env["data"]["endpoints"] if env and env.get("data") else []
     ids = sorted(x["identifier"] for x in eps)
-    check(tag + "details list the modules", ids == ["cdrs", "commands", "credentials", "locations", "sessions", "tariffs", "tokens"], ids)
+    want = ["cdrs", "commands", "credentials", "locations", "sessions", "tariffs", "tokens"]
+    if v != "2.1.1":
+        want = sorted(want + ["chargingprofiles"])
+    check(tag + "details list the modules", ids == want, ids)
     if v == "2.1.1":
         check(tag + "2.1.1 endpoints have no role", all("role" not in x for x in eps), eps)
     else:
         roles = {x["identifier"]: x.get("role") for x in eps}
         check(tag + "endpoint roles", roles.get("locations") == "SENDER" and roles.get("tokens") == "RECEIVER"
-              and roles.get("commands") == "RECEIVER", roles)
+              and roles.get("commands") == "RECEIVER" and roles.get("chargingprofiles") == "RECEIVER", roles)
     st, _, env = http("GET", CPO + "/ocpi/9.9", token_a, v)
     check(tag + "unsupported version -> 404 / 3002", st == 404 and env["status_code"] == 3002, (st, env))
 
@@ -399,7 +419,7 @@ def scenario(v, idx, token_a):
 
     # Sessions, CDRs, Tariffs
     # 5 seeded + one per earlier scenario (pushed by the admin route)
-    ns, nc = 5 + idx - 1, 4 + idx - 1
+    ns, nc = 5 + idx - 1 + 2 * max(0, idx - 2), 4 + idx - 1
     items, pages, hd = items_all(CPO + "/ocpi/%s/sessions" % v, token_c, v)
     check(tag + "sessions: %d in %d pages" % (ns, (ns + 2) // 3), items is not None and len(items) == ns
           and pages == (ns + 2) // 3, (len(items or []), pages))
@@ -530,6 +550,32 @@ def scenario(v, idx, token_a):
     cid, st, env = send("FLY_TO_MOON", {})
     check(tag + "unknown command -> NOT_SUPPORTED", st == 200 and env["data"]["result"] == "NOT_SUPPORTED", (st, env))
 
+    # command timeouts: a command the charger never answers gets TIMEOUT
+    # (2.1.1 CommandResponseType has TIMEOUT too); a late completion is
+    # not sent a second time
+    cid, st, env = send("START_SESSION", {"token": e.token_obj("SILENT", True), "location_id": "LOC-1", "evse_uid": "EVSE-1-1"})
+    ok = st == 200 and env["data"]["result"] == "ACCEPTED"
+    if v != "2.1.1":
+        ok = ok and env["data"].get("timeout") == 1
+    check(tag + "command with a 1 s timeout accepted", ok, (st, env))
+    t0 = time.time()
+    r = result(cid, 5.0)
+    check(tag + "unanswered command -> TIMEOUT result", r is not None and r.get("result") == "TIMEOUT"
+          and 0.8 < time.time() - t0 < 4.0, (r, time.time() - t0))
+    late, st, env = send("START_SESSION", {"token": e.token_obj("LATE", True), "location_id": "LOC-1", "evse_uid": "EVSE-1-1"})
+    r = result(late, 5.0)
+    time.sleep(2.0)
+    n = len(e.received("POST", "/cb/" + late))
+    check(tag + "late completion after TIMEOUT not sent", r is not None and r.get("result") == "TIMEOUT" and n == 1, (r, n))
+
+    # ChargingProfiles (2.2.1 and 2.3.0)
+    purl = CPO + "/ocpi/%s/chargingprofiles/" % v
+    if v == "2.1.1":
+        st, _, env = http("PUT", purl + "S-1", token_c, v, {})
+        check(tag + "no ChargingProfiles module in 2.1.1 -> 404", st == 404 and env and env["status_code"] == 2000, (st, env))
+    else:
+        profile_scenario(e, v, idx, token_c, purl, result)
+
     # pushes from the CPO
     loc, evse = "LOC-%d" % (idx + 1), "EVSE-%d-1" % (idx + 1)
     r = admin("POST", "/evse?loc=%s&evse=%s&status=CHARGING" % (loc, evse))
@@ -560,7 +606,7 @@ def scenario(v, idx, token_a):
     got = e.wait_for("POST", "/%s/cdrs" % v)
     check(tag + "CDR pushed (POST)", got and got[0][3]["id"] == "CDR-NEW-%d" % idx
           and ("stop_date_time" in got[0][3] if v == "2.1.1" else "end_date_time" in got[0][3]), got and got[0][3])
-    others = [x for x in e.log if "/sessions/" in x[1] and sid not in x[1]]
+    others = [x for x in e.log if "/sessions/" in x[1] and sid not in x[1] and "S-CP-" not in x[1]]
     check(tag + "sessions of other eMSPs not pushed here", not others, [x[1] for x in others])
 
     # real-time authorization and token pull (the CPO calls us)
@@ -595,6 +641,171 @@ def scenario(v, idx, token_a):
     check(tag + "pushes use the new token B", len(got) >= 2 and got[-1][2].get("Authorization") == auth_header(v, token_b2), got and got[-1][2].get("Authorization"))
     e.cpo_token = token_c2
     return e
+
+
+def profile_scenario(e, v, idx, token_c, purl, result):
+    tag = "[%s] " % v
+    sid = "S-CP-%d" % idx
+    admin("POST", "/new-session?id=%s&cc=NL&pid=EM%d" % (sid, idx))
+
+    def rurl():
+        cid = uuid.uuid4().hex[:12]
+        return cid, "%s/%s/cb/%s" % (e.base, v, cid)
+
+    def setp(session, limit=16.0, drop=None):
+        cid, u = rurl()
+        body = {"charging_profile": {"charging_rate_unit": "A", "charging_profile_period": [{"start_period": 0, "limit": limit}]},
+                "response_url": u}
+        if drop:
+            body["charging_profile"].pop(drop)
+        st, _, env = http("PUT", purl + session, token_c, v, body)
+        return cid, st, env
+
+    cid, st, env = setp(sid)
+    check(tag + "PUT SetChargingProfile accepted", st == 200 and env["data"] == {"result": "ACCEPTED", "timeout": 30}, (st, env))
+    r = result(cid)
+    check(tag + "ChargingProfileResult ACCEPTED posted", r == {"result": "ACCEPTED"}, r)
+    cid, st, env = setp(sid, 0.0)
+    check(tag + "ChargingProfileResult REJECTED (from the handler)", st == 200 and (result(cid) or {}).get("result") == "REJECTED", (st, env))
+    cid, st, env = setp(sid, drop="charging_rate_unit")
+    check(tag + "PUT SetChargingProfile without charging_rate_unit -> 400 / 2001", st == 400 and env["status_code"] == 2001, (st, env))
+    st, _, env = http("PUT", purl + sid, token_c, v, "{nope")
+    check(tag + "PUT SetChargingProfile invalid JSON -> 400 / 2001", st == 400 and env["status_code"] == 2001, (st, env))
+    cid, st, env = setp("S-NOPE")
+    check(tag + "SetChargingProfile on an unknown session -> UNKNOWN_SESSION", st == 200 and env["data"]["result"] == "UNKNOWN_SESSION", (st, env))
+    cid, st, env = setp("S-1")
+    check(tag + "SetChargingProfile on another eMSP's session -> REJECTED", st == 200 and env["data"]["result"] == "REJECTED", (st, env))
+    st, _, env = http("PUT", purl + sid, "WRONG", v, {})
+    check(tag + "ChargingProfiles with a bad token -> 401", st == 401, st)
+
+    cid, u = rurl()
+    st, _, env = http("GET", purl + sid + "?duration=900&response_url=" + urllib.parse.quote(u + "?x=1&y=2", safe=""), token_c, v)
+    check(tag + "GET ActiveChargingProfile accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    r = result(cid)
+    prof = (r or {}).get("profile") or {}
+    check(tag + "ActiveChargingProfileResult with the profile", r and r.get("result") == "ACCEPTED" and prof.get("start_date_time")
+          and prof["charging_profile"]["duration"] == 900 and prof["charging_profile"]["charging_profile_period"][0]["limit"] == 16.0, r)
+    got = e.received("POST", "/cb/" + cid)
+    check(tag + "result posted to the encoded response_url (query kept)", got and got[0][1].endswith("?x=1&y=2"), got and got[0][1])
+    st, _, env = http("GET", purl + sid + "?response_url=" + urllib.parse.quote(u, safe=""), token_c, v)
+    check(tag + "GET ActiveChargingProfile without duration -> 400 / 2001", st == 400 and env["status_code"] == 2001, (st, env))
+    st, _, env = http("GET", purl + sid + "?duration=abc&response_url=" + urllib.parse.quote(u, safe=""), token_c, v)
+    check(tag + "GET ActiveChargingProfile bad duration -> 400 / 2001", st == 400 and env["status_code"] == 2001, (st, env))
+
+    cid, u = rurl()
+    st, _, env = http("DELETE", purl + sid + "?response_url=" + urllib.parse.quote(u, safe=""), token_c, v)
+    check(tag + "DELETE ClearProfile accepted", st == 200 and env["data"]["result"] == "ACCEPTED", (st, env))
+    check(tag + "ClearProfileResult ACCEPTED posted", result(cid) == {"result": "ACCEPTED"})
+    st, _, env = http("DELETE", purl + sid, token_c, v)
+    check(tag + "DELETE ClearProfile without response_url -> 400 / 2001", st == 400 and env["status_code"] == 2001, (st, env))
+
+    # ActiveChargingProfile update pushed to the eMSP's sender interface
+    r = admin("POST", "/active-profile?session=" + sid)
+    check(tag + "ActiveChargingProfile update accepted", r and r.get("error") == "", r)
+    got = e.wait_for("PUT", "/%s/chargingprofiles/%s" % (v, sid))
+    check(tag + "ActiveChargingProfile PUT to the eMSP", got and got[0][3]["charging_profile"]["charging_profile_period"][0]["limit"] == 10.0
+          and got[0][3].get("start_date_time"), got and got[0][3])
+    r = admin("POST", "/active-profile?session=S-1")
+    check(tag + "no ActiveChargingProfile update without a SetChargingProfile", r and r.get("error"), r)
+
+    # a request the charge point never answers: dropped after its timeout
+    silent = "S-CP-%d-SILENT" % idx
+    admin("POST", "/new-session?id=%s&cc=NL&pid=EM%d" % (silent, idx))
+    before = (admin("GET", "/stats") or {}).get("profiles_timed_out", 0)
+    cid, st, env = setp(silent)
+    check(tag + "SetChargingProfile with a 1 s timeout", st == 200 and env["data"] == {"result": "ACCEPTED", "timeout": 1}, (st, env))
+    time.sleep(1.6)
+    s = admin("GET", "/stats") or {}
+    check(tag + "ChargingProfiles request timed out, nothing posted", s.get("profiles_timed_out") == before + 1
+          and not e.received("POST", "/cb/" + cid), s)
+
+
+EXPECTED_FAILED = 0
+
+
+def retry_scenario(idx):
+    """Pushes while the eMSP is down, then up again; give-up, CDR kept."""
+    global EXPECTED_FAILED
+    tag = "[retry] "
+    v = "2.2.1"
+    e = Emsp(EMSP_PORT + idx, [v], "NL", "EM%d" % idx)
+    b = "B-" + uuid.uuid4().hex
+    e.accept_tokens.add(b)
+    e.my_token = b
+    st, _, env = http("POST", CPO + "/ocpi/%s/credentials" % v, "TOKEN-A-5", v, e.creds(b))
+    check(tag + "eMSP registers", st == 200 and env["status_code"] == 1000, (st, env))
+    c = env["data"]["token"]
+    admin("POST", "/flush")
+
+    # down, then up: everything delivered, in order
+    e.stop()
+    s0 = admin("GET", "/stats")
+    admin("POST", "/evse?loc=LOC-6&evse=EVSE-6-1&status=CHARGING")
+    admin("POST", "/new-session?id=S-R-1&cc=NL&pid=EM%d" % idx)
+    admin("POST", "/new-cdr?id=CDR-R-1&cc=NL&pid=EM%d" % idx)
+    admin("POST", "/new-cdr?id=CDR-R-2&cc=NL&pid=EM%d" % idx)
+    time.sleep(0.7)
+    p = admin("GET", "/pushes")
+    mine = [x for x in p["pending"] if "EVSE-6-1" in x["what"] or "-R-" in x["what"]]
+    check(tag + "pushes wait while the eMSP is down", len(mine) == 4 and mine[0]["attempts"] >= 1 and mine[0]["last_error"]
+          and all(x["attempts"] == 0 for x in mine[1:]), mine)
+    s1 = admin("GET", "/stats")
+    check(tag + "failed attempts counted as retries", s1["push_retries"] > s0["push_retries"] and s1["pushes_failed"] == s0["pushes_failed"], s1)
+    e.start()
+    r = admin("POST", "/flush")
+    check(tag + "eMSP up again: outbox drained", r and r.get("idle") is True, r)
+    seq = [x[1] for x in e.log if x[0] in ("PATCH", "PUT", "POST") and ("EVSE-6-1" in x[1] or "/sessions/" in x[1] or "/cdrs" in x[1])]
+    cdrs = [x[3]["id"] for x in e.log if x[0] == "POST" and x[1].endswith("/cdrs")]
+    check(tag + "all delivered in order (EVSE, session, CDRs)", len(seq) == 4 and "EVSE-6-1" in seq[0] and "S-R-1" in seq[1]
+          and cdrs == ["CDR-R-1", "CDR-R-2"], (seq, cdrs))
+
+    # down for longer than the retries of a status push: the status push
+    # is given up, the CDR is kept and retried beyond the limit
+    e.stop()
+    s0 = admin("GET", "/stats")
+    admin("POST", "/evse?loc=LOC-6&evse=EVSE-6-1&status=AVAILABLE")
+    admin("POST", "/new-cdr?id=CDR-R-3&cc=NL&pid=EM%d" % idx)
+    time.sleep(4.5)
+    s1 = admin("GET", "/stats")
+    p = admin("GET", "/pushes")
+    gave = [x for x in p["failed"] if "EVSE-6-1 AVAILABLE" in x["what"]]
+    kept = [x for x in p["pending"] if x["what"] == "cdr CDR-R-3"]
+    check(tag + "status push given up after 4 attempts", s1["pushes_failed"] == s0["pushes_failed"] + 1 and gave
+          and gave[0]["attempts"] == 4, (s1, gave))
+    EXPECTED_FAILED += 1
+    check(tag + "CDR kept and retried beyond the limit", kept and kept[0]["attempts"] > 4, kept)
+    e.start()
+    admin("POST", "/flush")
+    cdrs = [x[3]["id"] for x in e.log if x[0] == "POST" and x[1].endswith("/cdrs")]
+    check(tag + "CDR delivered once the eMSP is back", cdrs[-1:] == ["CDR-R-3"], cdrs)
+
+    # a permanent error (400 / 2001): the CDR is parked, listed, retried
+    # on demand or expired
+    e.reject.add("cdrs")
+    admin("POST", "/new-cdr?id=CDR-R-4&cc=NL&pid=EM%d" % idx)
+    admin("POST", "/new-cdr?id=CDR-R-5&cc=NL&pid=EM%d" % idx)
+    admin("POST", "/flush")
+    p = admin("GET", "/pushes")
+    parked = {x["what"]: x for x in p["failed"] if x["kind"] == "cdrs"}
+    check(tag + "rejected CDRs parked in the failed list", set(parked) == {"cdr CDR-R-4", "cdr CDR-R-5"}
+          and all(x["failed"] and x["attempts"] == 1 for x in parked.values()), p["failed"])
+    EXPECTED_FAILED += 2
+    e.reject.discard("cdrs")
+    r = admin("POST", "/retry?id=" + parked.get("cdr CDR-R-4", {}).get("id", "x"))
+    admin("POST", "/flush")
+    cdrs = [x[3]["id"] for x in e.log if x[0] == "POST" and x[1].endswith("/cdrs")]
+    check(tag + "parked CDR retried on demand and delivered", r and r.get("error") == "" and cdrs[-1:] == ["CDR-R-4"], (r, cdrs))
+    s0 = admin("GET", "/stats")
+    r = admin("POST", "/expire?id=" + parked.get("cdr CDR-R-5", {}).get("id", "x"))
+    s1 = admin("GET", "/stats")
+    p = admin("GET", "/pushes")
+    check(tag + "parked CDR expired explicitly", r and r.get("error") == "" and s1["pushes_expired"] == s0["pushes_expired"] + 1
+          and not [x for x in p["failed"] + p["pending"] if x["what"] == "cdr CDR-R-5"], (r, s1))
+    r = admin("POST", "/expire?id=nope")
+    check(tag + "expire of an unknown push -> error", r and r.get("error"), r)
+    check(tag + "no bad Authorization from the CPO", not e.bad_auth, e.bad_auth)
+    st, _, env = http("DELETE", CPO + "/ocpi/%s/credentials" % v, c, v)
+    check(tag + "unregister", st == 200, (st, env))
 
 
 def cpo_initiated(idx):
@@ -642,6 +853,7 @@ def main():
     for i, (v, a) in enumerate((("2.1.1", "TOKEN-A-1"), ("2.2.1", "TOKEN-A-2"), ("2.3.0", "TOKEN-A-3"))):
         emsps.append(scenario(v, i + 1, a))
     cpo_initiated(4)
+    retry_scenario(5)
 
     # unregister the 2.2.1 eMSP (DELETE with its token)
     e = emsps[1]
@@ -655,9 +867,11 @@ def main():
     r = admin("POST", "/flush")
     s = admin("GET", "/stats")
     check("outbox drained", r and r.get("idle") is True, r)
-    check("no failed pushes", s and s.get("pushes_failed") == 0, s)
+    check("no failed pushes but those of the retry scenario", s and s.get("pushes_failed") == EXPECTED_FAILED, (s, EXPECTED_FAILED))
     check("2 parties still registered", s and s.get("parties") == 2, s)
     check("no command left pending", s and s.get("pending_commands") == 0, s)
+    check("no charging profile request left pending", s and s.get("pending_profiles") == 0, s)
+    check("commands timed out: one per version", s and s.get("commands_timed_out") == 6, s)
     print("PASS: %d FAIL: %d" % (PASS, FAIL))
     sys.exit(0 if FAIL == 0 else 1)
 

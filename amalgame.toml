@@ -4,18 +4,19 @@
 # charge point operator (CPO) role: the roaming interface between a
 # CPO and eMobility service providers (eMSPs) or a hub. Versions and
 # credentials handshake, Locations, Sessions, CDRs and Tariffs
-# (sender), Tokens and Commands (receiver), typed objects and
-# validation generated from the specification's data model.
+# (sender), Tokens, Commands and ChargingProfiles (receiver), pushes
+# retried with a backoff, typed objects and validation generated from
+# the specification's data model.
 #
 # Installation:
 #
-#   amc package add github.com/amalgame-lang/amalgame-ev-ocpi@v0.1.0
+#   amc package add github.com/amalgame-lang/amalgame-ev-ocpi@v0.2.0
 
 [package]
 name              = "amalgame-ev-ocpi"
-version           = "0.1.0"
+version           = "0.2.0"
 license           = "Apache-2.0"
-description       = "v0.1.0: OCPI 2.1.1, 2.2.1 and 2.3.0, CPO role — versions and credentials handshake (tokens A/B/C, both directions, update and unregister), response envelope and status codes, pagination (Link, X-Total-Count, X-Limit), Locations / Sessions / CDRs / Tariffs sender (pull and push), Tokens receiver with real-time authorization, Commands receiver with asynchronous results, typed objects and validation generated from the OCPI data model, a storage interface with in-memory and PostgreSQL stores, built on Mosaic and the net-http client."
+description       = "v0.2.0: OCPI 2.1.1, 2.2.1 and 2.3.0, CPO role — versions and credentials handshake (tokens A/B/C, both directions, update and unregister), response envelope and status codes, pagination (Link, X-Total-Count, X-Limit), Locations / Sessions / CDRs / Tariffs sender (pull and push), Tokens receiver with real-time authorization, Commands receiver with asynchronous results and timeouts, ChargingProfiles receiver (2.2.1 / 2.3.0) with asynchronous results and ActiveChargingProfile updates, pushes retried with an exponential backoff (CDRs kept in the store until delivered), typed objects and validation generated from the OCPI data model, a storage interface with in-memory and PostgreSQL stores, an OCPP bridge example, built on Mosaic and the net-http client."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.9.5"
 schema-version    = 1
@@ -40,6 +41,7 @@ classes   = [
     "OcpiResult",
     "OcpiClient",
     "OcpiCommand",
+    "OcpiProfileRequest",
     "OcpiPush",
     "OcpiCpo",
     # BEGIN GENERATED CLASSES (tools/gen.py)

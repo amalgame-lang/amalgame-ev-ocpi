@@ -9,6 +9,8 @@
 //   tariffs     tariff id                            Tariff
 //   tokens      country/party/uid/type               Token (received from eMSPs)
 //   parties     the token the party calls us with     OcpiParty.ToJson()
+//   outbox      push id                              OcpiPush.ToJson() (CDR pushes not yet delivered)
+//   chargingprofiles  session id                     the eMSP that set a profile on it
 //
 // A store is four closures (put, get, delete, list), so any database
 // fits: OcpiStore.Memory() keeps everything in memory (lost on

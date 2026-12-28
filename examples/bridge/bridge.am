@@ -21,8 +21,14 @@
 // and OCPI commands become OCPP calls: START_SESSION ->
 // RemoteStartTransaction / RequestStartTransaction, STOP_SESSION ->
 // RemoteStopTransaction / RequestStopTransaction, UNLOCK_CONNECTOR ->
-// UnlockConnector; the station's answer is the command's asynchronous
-// result. RESERVE_NOW and CANCEL_RESERVATION answer NOT_SUPPORTED here.
+// UnlockConnector, RESERVE_NOW -> ReserveNow (the OCPI reservation_id,
+// a string, gets an integer OCPP id), CANCEL_RESERVATION ->
+// CancelReservation; the station's answer is the command's asynchronous
+// result. OCPI ChargingProfiles (2.2.1 / 2.3.0) on a session become OCPP
+// smart charging calls on its EVSE: SetChargingProfile -> SetChargingProfile
+// (a TxProfile for the transaction), ClearProfile -> ClearChargingProfile,
+// GET ActiveChargingProfile -> GetCompositeSchedule (the schedule becomes
+// the ActiveChargingProfile). Payloads for OCPP 1.6 and 2.x.
 //
 // Threads: the CSMS runs its fibers on the main thread, the OCPI server
 // runs on its own threads. They meet through the OCPI store (locked) and
@@ -47,6 +53,11 @@ public class Bridge {
     public Queue:    List<OcpiCommand>          // OCPI commands for the fiber side
     public TxStart:  Map<string, string>        // session id -> start date-time
     public TxToken:  Map<string, string>        // session id -> token uid
+    public ProfileQueue: List<OcpiProfileRequest>   // OCPI charging profile requests for the fiber side
+    public ProfileIds: Map<string, int>         // session id -> OCPP charging profile id
+    public ResIds:   Map<string, int>           // OCPI reservation id -> OCPP reservation id
+    public ResStation: Map<string, string>      // OCPI reservation id -> station
+    public Seq:      int
 
     public Bridge(OcpiCpo cpo, Csms csms) {
         this.Cpo = cpo
@@ -55,6 +66,11 @@ public class Bridge {
         this.Queue = new List<OcpiCommand>()
         this.TxStart = new Map<string, string>()
         this.TxToken = new Map<string, string>()
+        this.ProfileQueue = new List<OcpiProfileRequest>()
+        this.ProfileIds = new Map<string, int>()
+        this.ResIds = new Map<string, int>()
+        this.ResStation = new Map<string, string>()
+        this.Seq = 0
     }
 
     // ── tokens (OCPI thread writes, fiber side reads) ──
@@ -183,7 +199,8 @@ public class Bridge {
 
     // ── commands: OCPI thread queues, fiber side runs ──
     public string Command(OcpiCommand c) {
-        if (c.Type != "START_SESSION" && c.Type != "STOP_SESSION" && c.Type != "UNLOCK_CONNECTOR") { return "NOT_SUPPORTED" }
+        if (c.Type != "START_SESSION" && c.Type != "STOP_SESSION" && c.Type != "UNLOCK_CONNECTOR"
+            && c.Type != "RESERVE_NOW" && c.Type != "CANCEL_RESERVATION") { return "NOT_SUPPORTED" }
         Ocpi.Lock()
         this.Queue.Add(c)
         Ocpi.Unlock()
@@ -207,14 +224,28 @@ public class Bridge {
         for i in 0..n {
             this.Run(jobs.Get(i))
         }
+        Ocpi.Lock()
+        let profs: List<OcpiProfileRequest> = this.ProfileQueue
+        this.ProfileQueue = new List<OcpiProfileRequest>()
+        Ocpi.Unlock()
+        let m: int = profs.Count()
+        for i in 0..m {
+            this.RunProfile(profs.Get(i))
+        }
     }
 
     public void Run(OcpiCommand c) {
         var stationId: string = ""
         if (c.Type == "STOP_SESSION") {
-            let sid: string = c.SessionId()
-            let dash: int = String_LastIndexOf(sid, "-")
-            if (dash > 0) { stationId = String_Substring(sid, 0, dash) }
+            stationId = Bridge.StationOfSession(c.SessionId())
+        } else if (c.Type == "CANCEL_RESERVATION") {
+            Ocpi.Lock()
+            if (this.ResStation.Has(c.ReservationId())) { stationId = this.ResStation.Get(c.ReservationId()) }
+            Ocpi.Unlock()
+            if (stationId == "") {
+                this.Cpo.CompleteCommand(c, "UNKNOWN_RESERVATION", "unknown reservation " + c.ReservationId())
+                return
+            }
         } else {
             stationId = Bridge.StationOfLoc(c.LocationId())
         }
@@ -234,7 +265,17 @@ public class Bridge {
         if (c.Type == "UNLOCK_CONNECTOR") {
             r = st.UnlockConnector(Bridge.EvseOf(c.EvseUid()), 1)
         }
-        if (r != null && r.Ok && (r.Status() == "Accepted" || r.Status() == "Unlocked")) {
+        if (c.Type == "RESERVE_NOW") {
+            r = st.Call("ReserveNow", this.ReserveNowPayload(st, c, stationId))
+        }
+        if (c.Type == "CANCEL_RESERVATION") {
+            let p = OcpiJson.NewObject()
+            OcpiJson.PutInt(p, "reservationId", this.ResId(c.ReservationId()))
+            r = st.Call("CancelReservation", p)
+        }
+        var result: string = "REJECTED"
+        if (r != null && r.Ok) { result = Bridge.CommandResult(c.Type, r.Status()) }
+        if (result == "ACCEPTED") {
             this.Cpo.CompleteCommand(c, "ACCEPTED", "")
         } else {
             var why: string = "no answer"
@@ -242,8 +283,230 @@ public class Bridge {
                 why = r.Status()
                 if (!r.Ok) { why = r.ErrorCode }
             }
-            this.Cpo.CompleteCommand(c, "REJECTED", "station answered " + why)
+            this.Cpo.CompleteCommand(c, result, "station answered " + why)
         }
+    }
+
+    // The OCPI CommandResultType of an OCPP answer's status.
+    public static string CommandResult(string type, string status) {
+        if (status == "Accepted" || status == "Unlocked") { return "ACCEPTED" }
+        if (type == "RESERVE_NOW") {
+            if (status == "Occupied") { return "EVSE_OCCUPIED" }
+            if (status == "Faulted" || status == "Unavailable") { return "EVSE_INOPERATIVE" }
+        }
+        if (type == "CANCEL_RESERVATION" && status == "Rejected") { return "UNKNOWN_RESERVATION" }
+        return "REJECTED"
+    }
+
+    public static string StationOfSession(string sid) {
+        let dash: int = String_LastIndexOf(sid, "-")
+        if (dash > 0) { return String_Substring(sid, 0, dash) }
+        return ""
+    }
+
+    // ── reservations ──────────────────────────────────
+    // The OCPP reservation id (an integer) of an OCPI reservation id: the
+    // number itself when it is one, else a new one.
+    public int ResId(string ocpiId) {
+        var id: int = 0
+        Ocpi.Lock()
+        if (this.ResIds.Has(ocpiId)) {
+            id = this.ResIds.Get(ocpiId)
+        } else {
+            id = String_ToInt(ocpiId)
+            if (String_FromInt(id) != ocpiId || id <= 0) {
+                this.Seq = this.Seq + 1
+                id = 100000 + this.Seq
+            }
+            this.ResIds.Set(ocpiId, id)
+        }
+        Ocpi.Unlock()
+        return id
+    }
+
+    public JsonValue ReserveNowPayload(Station st, OcpiCommand c, string stationId) {
+        Ocpi.Lock()
+        this.ResStation.Set(c.ReservationId(), stationId)
+        Ocpi.Unlock()
+        let evse: int = Bridge.EvseOf(c.EvseUid())
+        let p = OcpiJson.NewObject()
+        if (st.Version == "1.6") {
+            OcpiJson.PutInt(p, "connectorId", evse)
+            OcpiJson.PutStr(p, "expiryDate", c.ExpiryDate())
+            OcpiJson.PutStr(p, "idTag", c.Token().Uid())
+            OcpiJson.PutInt(p, "reservationId", this.ResId(c.ReservationId()))
+        } else {
+            OcpiJson.PutInt(p, "id", this.ResId(c.ReservationId()))
+            OcpiJson.PutStr(p, "expiryDateTime", c.ExpiryDate())
+            let tok = OcpiJson.NewObject()
+            OcpiJson.PutStr(tok, "idToken", c.Token().Uid())
+            OcpiJson.PutStr(tok, "type", "Central")
+            OcpiJson.Put(p, "idToken", tok)
+            if (evse > 0) { OcpiJson.PutInt(p, "evseId", evse) }
+        }
+        return p
+    }
+
+    // ── charging profiles: OCPI thread queues, fiber side runs ──
+    public string Profile(OcpiProfileRequest r) {
+        if (Bridge.StationOfSession(r.SessionId) == "") { return "REJECTED" }
+        Ocpi.Lock()
+        this.ProfileQueue.Add(r)
+        Ocpi.Unlock()
+        return "ACCEPTED"
+    }
+
+    public int ProfileId(string sid) {
+        var id: int = 0
+        Ocpi.Lock()
+        if (this.ProfileIds.Has(sid)) {
+            id = this.ProfileIds.Get(sid)
+        } else {
+            this.Seq = this.Seq + 1
+            id = this.Seq
+            this.ProfileIds.Set(sid, id)
+        }
+        Ocpi.Unlock()
+        return id
+    }
+
+    // An OCPI ChargingProfile as an OCPP charging schedule (1.6: one
+    // object; 2.x: with an id, in a list).
+    public static JsonValue Schedule(OcpiChargingProfile cp, int id, bool v16) {
+        let s = OcpiJson.NewObject()
+        if (!v16) { OcpiJson.PutInt(s, "id", id) }
+        if (cp.HasStartDateTime()) { OcpiJson.PutStr(s, "startSchedule", cp.StartDateTime()) }
+        if (cp.HasDuration()) { OcpiJson.PutInt(s, "duration", cp.Duration()) }
+        OcpiJson.PutStr(s, "chargingRateUnit", cp.ChargingRateUnit())
+        let n: int = cp.ChargingProfilePeriodCount()
+        for i in 0..n {
+            let per: OcpiChargingProfilePeriod = cp.ChargingProfilePeriodAt(i)
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutInt(o, "startPeriod", per.StartPeriod())
+            OcpiJson.PutNum(o, "limit", per.Limit())
+            OcpiJson.Add(s, "chargingSchedulePeriod", o)
+        }
+        if (cp.HasMinChargingRate()) { OcpiJson.PutNum(s, "minChargingRate", cp.MinChargingRate()) }
+        return s
+    }
+
+    // An OCPP composite schedule as an OCPI ActiveChargingProfile.
+    public static JsonValue Active(JsonValue sched, string start) {
+        let cp = new OcpiChargingProfile()
+        cp.SetChargingRateUnit(OcpiJson.Str(sched, "chargingRateUnit"))
+        if (sched.Has("duration")) { cp.SetDuration(OcpiJson.Int(sched, "duration")) }
+        if (sched.Has("minChargingRate")) { cp.SetMinChargingRate(OcpiJson.Num(sched, "minChargingRate")) }
+        let ps: JsonValue = sched.Get("chargingSchedulePeriod")
+        let n: int = ps.Length()
+        for i in 0..n {
+            let per = new OcpiChargingProfilePeriod()
+            per.SetStartPeriod(OcpiJson.Int(ps.At(i), "startPeriod")).SetLimit(OcpiJson.Num(ps.At(i), "limit"))
+            cp.AddChargingProfilePeriod(per)
+        }
+        var s: string = start
+        if (s == "") { s = Ocpi.Now() }
+        let a = new OcpiActiveChargingProfile()
+        a.SetStartDateTime(s).SetChargingProfile(cp)
+        return a.Raw
+    }
+
+    public void RunProfile(OcpiProfileRequest r) {
+        let sid: string = r.SessionId
+        let st: Station = this.Csms.Find(Bridge.StationOfSession(sid))
+        if (st == null) {
+            this.Cpo.CompleteChargingProfile(r, "REJECTED", null)
+            return
+        }
+        let v16: bool = st.Version == "1.6"
+        let evse: int = Bridge.EvseOf(r.EvseUid())
+        let tx: string = String_Substring(sid, String_LastIndexOf(sid, "-") + 1, -1)
+        let p = OcpiJson.NewObject()
+        if (r.Type == "SetChargingProfile") {
+            let cp: OcpiChargingProfile = r.ChargingProfile()
+            if (cp.ChargingProfilePeriodCount() == 0) {
+                this.Cpo.CompleteChargingProfile(r, "REJECTED", null)
+                return
+            }
+            let id: int = this.ProfileId(sid)
+            let prof = OcpiJson.NewObject()
+            if (v16) { OcpiJson.PutInt(prof, "chargingProfileId", id) } else { OcpiJson.PutInt(prof, "id", id) }
+            OcpiJson.PutInt(prof, "stackLevel", 0)
+            OcpiJson.PutStr(prof, "chargingProfilePurpose", "TxProfile")
+            if (cp.HasStartDateTime()) {
+                OcpiJson.PutStr(prof, "chargingProfileKind", "Absolute")
+            } else {
+                OcpiJson.PutStr(prof, "chargingProfileKind", "Relative")
+            }
+            if (v16) {
+                OcpiJson.PutInt(prof, "transactionId", String_ToInt(tx))
+                OcpiJson.Put(prof, "chargingSchedule", Bridge.Schedule(cp, id, true))
+                OcpiJson.PutInt(p, "connectorId", evse)
+                OcpiJson.Put(p, "csChargingProfiles", prof)
+            } else {
+                OcpiJson.PutStr(prof, "transactionId", tx)
+                OcpiJson.Add(prof, "chargingSchedule", Bridge.Schedule(cp, id, false))
+                OcpiJson.PutInt(p, "evseId", evse)
+                OcpiJson.Put(p, "chargingProfile", prof)
+            }
+            let res: OcppResult = st.Call("SetChargingProfile", p)
+            var result: string = "REJECTED"
+            if (res.Ok && res.Status() == "Accepted") { result = "ACCEPTED" }
+            this.Cpo.CompleteChargingProfile(r, result, null)
+            return
+        }
+        if (r.Type == "ClearProfile") {
+            var known: bool = false
+            var id: int = 0
+            Ocpi.Lock()
+            if (this.ProfileIds.Has(sid)) {
+                known = true
+                id = this.ProfileIds.Get(sid)
+            }
+            Ocpi.Unlock()
+            if (v16) {
+                if (known) {
+                    OcpiJson.PutInt(p, "id", id)
+                } else {
+                    OcpiJson.PutInt(p, "connectorId", evse)
+                    OcpiJson.PutStr(p, "chargingProfilePurpose", "TxProfile")
+                }
+            } else {
+                if (known) {
+                    OcpiJson.PutInt(p, "chargingProfileId", id)
+                } else {
+                    let crit = OcpiJson.NewObject()
+                    OcpiJson.PutInt(crit, "evseId", evse)
+                    OcpiJson.PutStr(crit, "chargingProfilePurpose", "TxProfile")
+                    OcpiJson.Put(p, "chargingProfileCriteria", crit)
+                }
+            }
+            let res: OcppResult = st.Call("ClearChargingProfile", p)
+            var result: string = "REJECTED"
+            if (res.Ok && res.Status() == "Accepted") { result = "ACCEPTED" }
+            if (res.Ok && res.Status() == "Unknown") { result = "UNKNOWN" }
+            this.Cpo.CompleteChargingProfile(r, result, null)
+            return
+        }
+        // ActiveChargingProfile: the station's composite schedule
+        OcpiJson.PutInt(p, "duration", r.Duration)
+        if (v16) { OcpiJson.PutInt(p, "connectorId", evse) } else { OcpiJson.PutInt(p, "evseId", evse) }
+        let res: OcppResult = st.Call("GetCompositeSchedule", p)
+        if (!res.Ok || res.Status() != "Accepted") {
+            this.Cpo.CompleteChargingProfile(r, "REJECTED", null)
+            return
+        }
+        var sched: JsonValue = res.Payload.Get("chargingSchedule")
+        var start: string = OcpiJson.Str(res.Payload, "scheduleStart")
+        if (!v16) {
+            let s2: JsonValue = res.Payload.Get("schedule")
+            sched = s2
+            start = OcpiJson.Str(s2, "scheduleStart")
+        }
+        if (!sched.IsObject()) {
+            this.Cpo.CompleteChargingProfile(r, "UNKNOWN", null)
+            return
+        }
+        this.Cpo.CompleteChargingProfile(r, "ACCEPTED", Bridge.Active(sched, start))
     }
 }
 
@@ -268,6 +531,7 @@ public class Program {
             return 0
         })
         cpo.WithCommandHandler((c: OcpiCommand) => { return b.Command(c) })
+        cpo.WithChargingProfileHandler((r: OcpiProfileRequest) => { return b.Profile(r) })
 
         csms.On("StatusNotification", (req: OcppRequest) => {
             let p: JsonValue = req.Payload

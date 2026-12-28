@@ -15,13 +15,15 @@
 //   GET  /{version}/sessions, /cdrs, /tariffs         sender, paginated
 //   GET PUT PATCH /{version}/tokens/{cc}/{party}/{uid}[?type=]   receiver
 //   POST /{version}/commands/{command}                receiver
+//   GET PUT DELETE /{version}/chargingprofiles/{session_id}   receiver (2.2.1, 2.3.0)
 //
 // and, as a client of the registered eMSPs: pushes of Locations, EVSE
 // status, Sessions, CDRs and Tariffs to their receiver interfaces (on
-// the outbox thread), real-time authorization and token pulls against
-// their Tokens sender interface, asynchronous command results, and the
-// registration started from our side (Register, UpdateCredentials,
-// Unregister).
+// the outbox thread, retried with a backoff), real-time authorization
+// and token pulls against their Tokens sender interface, asynchronous
+// command and charging profile results, ActiveChargingProfile updates,
+// and the registration started from our side (Register,
+// UpdateCredentials, Unregister).
 //
 // Objects are stored in the 2.2.1 shape, with the optional fields 2.3.0
 // added (help_phone, parking, connector capabilities...), and converted
@@ -32,7 +34,8 @@
 // The server runs one thread per connection (WebApp.ServeMt): a
 // handler may call the other party (registration, authorization)
 // without blocking the other requests. The store, the party list and
-// the outbox are protected by a lock.
+// the outbox are protected by a lock. Two more threads: the outbox and
+// the timeouts of commands and charging profile requests.
 
 namespace Amalgame.Ev.Ocpi
 
@@ -51,6 +54,8 @@ public class OcpiCommand {
     public ResponseUrl: string
     public Result:      string      // the asynchronous result, once completed
     public Done:        bool
+    public TimeoutSec:  int         // given to the eMSP; the handler may change it (0: no timeout)
+    public Deadline:    int         // Ocpi.MonoMs() after which the result is TIMEOUT, 0: none
 
     public OcpiCommand() {
         this.Id = ""
@@ -61,6 +66,8 @@ public class OcpiCommand {
         this.ResponseUrl = ""
         this.Result = ""
         this.Done = false
+        this.TimeoutSec = 30
+        this.Deadline = 0
     }
 
     public string LocationId()   { return OcpiJson.Str(this.Body, "location_id") }
@@ -68,24 +75,138 @@ public class OcpiCommand {
     public string ConnectorId()  { return OcpiJson.Str(this.Body, "connector_id") }
     public string SessionId()    { return OcpiJson.Str(this.Body, "session_id") }
     public string ReservationId() { return OcpiJson.Str(this.Body, "reservation_id") }
+    public string ExpiryDate()   { return OcpiJson.Str(this.Body, "expiry_date") }
     public string AuthorizationReference() { return OcpiJson.Str(this.Body, "authorization_reference") }
     public OcpiToken Token()     { return OcpiToken.Of(OcpiJson.Obj(this.Body, "token")) }
 }
 
-// A request waiting on the outbox.
+// A request of the ChargingProfiles module (receiver interface, OCPI
+// 2.2.1 and 2.3.0) about one session:
+//
+//   Type                    HTTP     asynchronous result
+//   ActiveChargingProfile   GET      ActiveChargingProfileResult (with the profile)
+//   SetChargingProfile      PUT      ChargingProfileResult
+//   ClearProfile            DELETE   ClearProfileResult
+public class OcpiProfileRequest {
+    public Id:          string
+    public Type:        string
+    public Version:     string
+    public Party:       OcpiParty
+    public SessionId:   string
+    public Session:     JsonValue   // the stored Session (2.2.1 / 2.3.0 shape)
+    public Duration:    int         // ActiveChargingProfile: seconds asked for
+    public Body:        JsonValue   // SetChargingProfile: the request object
+    public ResponseUrl: string
+    public Result:      string      // ChargingProfileResultType, once completed
+    public Done:        bool
+    public TimeoutSec:  int
+    public Deadline:    int
+
+    public OcpiProfileRequest() {
+        this.Id = ""
+        this.Type = ""
+        this.Version = ""
+        this.Party = null
+        this.SessionId = ""
+        this.Session = null
+        this.Duration = 0
+        this.Body = OcpiJson.NewObject()
+        this.ResponseUrl = ""
+        this.Result = ""
+        this.Done = false
+        this.TimeoutSec = 30
+        this.Deadline = 0
+    }
+
+    // SetChargingProfile: the profile to apply.
+    public OcpiChargingProfile ChargingProfile() { return OcpiChargingProfile.Of(OcpiJson.Obj(this.Body, "charging_profile")) }
+    public OcpiSession SessionObject() { return OcpiSession.Of(this.Session) }
+    public string EvseUid()     { return OcpiJson.Str(this.Session, "evse_uid") }
+    public string LocationId()  { return OcpiJson.Str(this.Session, "location_id") }
+    public string ConnectorId() { return OcpiJson.Str(this.Session, "connector_id") }
+}
+
+// A request to another party waiting on the outbox. Delivered in order
+// per party; a failed attempt is retried with an exponential backoff
+// (OcpiCpo.WithPushRetry). CDR pushes (Kind "cdrs") are kept in the
+// store (kind "outbox") until delivered or expired, and retried as
+// long as the failure looks temporary.
 public class OcpiPush {
-    public Party:  OcpiParty
-    public Method: string
-    public Url:    string
-    public Body:   JsonValue
-    public What:   string
+    public Id:         string
+    public Party:      OcpiParty    // at enqueue time (null when loaded from the store)
+    public ToCountry:  string       // the party, looked up again on every attempt
+    public ToParty:    string
+    public Method:     string
+    public Url:        string
+    public Body:       JsonValue
+    public What:       string
+    public Kind:       string       // locations, sessions, cdrs, tariffs, commands, chargingprofiles
+    public Created:    string       // OCPI DateTime
+    public Attempts:   int
+    public NextAt:     int          // Ocpi.MonoMs() of the next attempt
+    public LastError:  string
+    public LastStatus: int          // HTTP status of the last attempt, 0: none
+    public Failed:     bool         // given up (non-CDR) or parked (CDR)
+    public Persist:    bool
+    public Expired:    bool
 
     public OcpiPush() {
+        this.Id = ""
         this.Party = null
+        this.ToCountry = ""
+        this.ToParty = ""
         this.Method = ""
         this.Url = ""
         this.Body = null
         this.What = ""
+        this.Kind = ""
+        this.Created = ""
+        this.Attempts = 0
+        this.NextAt = 0
+        this.LastError = ""
+        this.LastStatus = 0
+        this.Failed = false
+        this.Persist = false
+        this.Expired = false
+    }
+
+    public string ToJson() {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "id", this.Id)
+        OcpiJson.PutStr(o, "to_country_code", this.ToCountry)
+        OcpiJson.PutStr(o, "to_party_id", this.ToParty)
+        OcpiJson.PutStr(o, "method", this.Method)
+        OcpiJson.PutStr(o, "url", this.Url)
+        if (this.Body != null) { OcpiJson.Put(o, "body", this.Body) }
+        OcpiJson.PutStr(o, "what", this.What)
+        OcpiJson.PutStr(o, "kind", this.Kind)
+        OcpiJson.PutStr(o, "created", this.Created)
+        OcpiJson.PutInt(o, "attempts", this.Attempts)
+        OcpiJson.PutStr(o, "last_error", this.LastError)
+        OcpiJson.PutInt(o, "last_status", this.LastStatus)
+        OcpiJson.PutBool(o, "failed", this.Failed)
+        return Json.Encode(o)
+    }
+
+    public static OcpiPush FromJson(string text) {
+        let j = new OcpiPush()
+        let o: JsonValue = OcpiJson.Parse(text)
+        if (o == null) { return null }
+        j.Id = OcpiJson.Str(o, "id")
+        j.ToCountry = OcpiJson.Str(o, "to_country_code")
+        j.ToParty = OcpiJson.Str(o, "to_party_id")
+        j.Method = OcpiJson.Str(o, "method")
+        j.Url = OcpiJson.Str(o, "url")
+        if (o.Has("body")) { j.Body = o.Get("body") }
+        j.What = OcpiJson.Str(o, "what")
+        j.Kind = OcpiJson.Str(o, "kind")
+        j.Created = OcpiJson.Str(o, "created")
+        j.Attempts = OcpiJson.Int(o, "attempts")
+        j.LastError = OcpiJson.Str(o, "last_error")
+        j.LastStatus = OcpiJson.Int(o, "last_status")
+        j.Failed = OcpiJson.Bool(o, "failed")
+        j.Persist = true
+        return j
     }
 }
 
@@ -98,17 +219,29 @@ public class OcpiCpo {
     public Store:       OcpiStore
     public Parties:     Map<string, OcpiParty>    // by the token they call us with
     public Commands:    Map<string, OcpiCommand>  // accepted, not completed
-    public Outbox:      List<OcpiPush>
+    public Profiles:    Map<string, OcpiProfileRequest>  // accepted, not completed
+    public Outbox:      List<OcpiPush>       // waiting, in order
+    public Failed:      List<OcpiPush>       // given up (the last MaxFailedKept) and parked CDRs
     public MaxLimit:    int              // page size cap (X-Limit)
     public CommandTimeoutSec: int
+    public ProfileTimeoutSec: int
     public OnCommand:   Closure<OcpiCommand, string>
+    public OnProfile:   Closure<OcpiProfileRequest, string>
     public OnToken:     Closure<OcpiToken, int>
     public LogFn:       Closure<string, int>
     public OutboxRunning: bool
     public OutboxBusy:  bool
     public PushesSent:  int
-    public PushesFailed: int
+    public PushesFailed: int             // given up, or CDRs parked after a permanent error
+    public PushRetries: int              // failed attempts that will be retried
+    public PushesExpired: int            // removed by ExpirePush
     public LastPushError: string
+    public PushMaxAttempts: int          // per push (CDRs: retried beyond, as long as the error is temporary)
+    public PushBaseDelayMs: int          // first retry delay, doubled on every attempt
+    public PushMaxDelayMs: int
+    public MaxFailedKept: int
+    public CommandsTimedOut: int
+    public ProfilesTimedOut: int
     public ClientTimeoutMs: int
     public Why:         string           // why the last Authorize / PullTokens failed
 
@@ -121,17 +254,29 @@ public class OcpiCpo {
         this.Store = OcpiStore.Memory()
         this.Parties = new Map<string, OcpiParty>()
         this.Commands = new Map<string, OcpiCommand>()
+        this.Profiles = new Map<string, OcpiProfileRequest>()
         this.Outbox = new List<OcpiPush>()
+        this.Failed = new List<OcpiPush>()
         this.MaxLimit = 50
         this.CommandTimeoutSec = 30
+        this.ProfileTimeoutSec = 30
         this.OnCommand = null
+        this.OnProfile = null
         this.OnToken = null
         this.LogFn = null
         this.OutboxRunning = false
         this.OutboxBusy = false
         this.PushesSent = 0
         this.PushesFailed = 0
+        this.PushRetries = 0
+        this.PushesExpired = 0
         this.LastPushError = ""
+        this.PushMaxAttempts = 8
+        this.PushBaseDelayMs = 1000
+        this.PushMaxDelayMs = 600000
+        this.MaxFailedKept = 1000
+        this.CommandsTimedOut = 0
+        this.ProfilesTimedOut = 0
         this.ClientTimeoutMs = 10000
         this.Why = ""
     }
@@ -150,7 +295,22 @@ public class OcpiCpo {
     public OcpiCpo WithMaxLimit(int n) { this.MaxLimit = n; return this }
     public OcpiCpo WithCommandTimeoutSec(int s) { this.CommandTimeoutSec = s; return this }
     public OcpiCpo WithClientTimeoutMs(int ms) { this.ClientTimeoutMs = ms; return this }
+    public OcpiCpo WithProfileTimeoutSec(int s) { this.ProfileTimeoutSec = s; return this }
     public OcpiCpo WithCommandHandler(Closure<OcpiCommand, string> f) { this.OnCommand = f; return this }
+    // ChargingProfiles (2.2.1 / 2.3.0): the handler answers a
+    // ChargingProfileResponseType (ACCEPTED, REJECTED, NOT_SUPPORTED,
+    // TOO_OFTEN); after ACCEPTED, CompleteChargingProfile sends the
+    // result. The module is listed in the version details only with a
+    // handler.
+    public OcpiCpo WithChargingProfileHandler(Closure<OcpiProfileRequest, string> f) { this.OnProfile = f; return this }
+    // Retries of the pushes: at most `maxAttempts` attempts, the first
+    // retry after `baseDelayMs`, doubled each time up to `maxDelayMs`.
+    public OcpiCpo WithPushRetry(int maxAttempts, int baseDelayMs, int maxDelayMs) {
+        this.PushMaxAttempts = maxAttempts
+        this.PushBaseDelayMs = baseDelayMs
+        this.PushMaxDelayMs = maxDelayMs
+        return this
+    }
     public OcpiCpo WithTokenHandler(Closure<OcpiToken, int> f) { this.OnToken = f; return this }
     public OcpiCpo WithLog(Closure<string, int> f) { this.LogFn = f; return this }
 
@@ -329,6 +489,9 @@ public class OcpiCpo {
         eps.AppendItem(this.endpoint(v, "tariffs", "SENDER"))
         eps.AppendItem(this.endpoint(v, "tokens", "RECEIVER"))
         eps.AppendItem(this.endpoint(v, "commands", "RECEIVER"))
+        if (!Ocpi.Is211(v) && this.OnProfile != null) {
+            eps.AppendItem(this.endpoint(v, "chargingprofiles", "RECEIVER"))
+        }
         OcpiJson.Put(d, "endpoints", eps)
         return this.ok(ctx, d)
     }
@@ -753,28 +916,41 @@ public class OcpiCpo {
         c.Party = p
         c.Body = canon
         c.ResponseUrl = OcpiJson.Str(canon, "response_url")
+        c.TimeoutSec = this.CommandTimeoutSec
         var result: string = "NOT_SUPPORTED"
         let f: Closure<OcpiCommand, string> = this.OnCommand
         if (f != null) { result = f(c) }
         if (result == "ACCEPTED") {
             Ocpi.Lock()
-            this.Commands.Set(c.Id, c)
+            // (a handler may have completed it already)
+            if (!c.Done) {
+                if (c.TimeoutSec > 0) { c.Deadline = Ocpi.MonoMs() + c.TimeoutSec * 1000 }
+                this.Commands.Set(c.Id, c)
+            }
             Ocpi.Unlock()
         }
-        return this.ok(ctx, this.commandResponse(v, result, this.CommandTimeoutSec))
+        return this.ok(ctx, this.commandResponse(v, result, c.TimeoutSec))
     }
 
     // Send the asynchronous result of an accepted command to the eMSP
     // (2.2+: a CommandResult; 2.1.1: a CommandResponse). `result` is a
     // 2.2 CommandResultType (ACCEPTED, REJECTED, FAILED, TIMEOUT,
     // EVSE_OCCUPIED, EVSE_INOPERATIVE, CANCELED_RESERVATION,
-    // UNKNOWN_RESERVATION, NOT_SUPPORTED).
-    public void CompleteCommand(OcpiCommand c, string result, string message) {
+    // UNKNOWN_RESERVATION, NOT_SUPPORTED). Only the first completion is
+    // sent: false when the command was already completed (or timed out).
+    public bool CompleteCommand(OcpiCommand c, string result, string message) {
         Ocpi.Lock()
-        if (this.Commands.Has(c.Id)) { this.Commands.Remove(c.Id) }
+        let first: bool = !c.Done
+        if (first) {
+            c.Done = true
+            c.Result = result
+            if (this.Commands.Has(c.Id)) { this.Commands.Remove(c.Id) }
+        }
         Ocpi.Unlock()
-        c.Result = result
-        c.Done = true
+        if (!first) {
+            this.Log("command " + c.Type + " already completed (" + c.Result + "): " + result + " not sent")
+            return false
+        }
         let o = OcpiJson.NewObject()
         if (Ocpi.Is211(c.Version)) {
             OcpiJson.PutStr(o, "result", Ocpi211.ResultDown(result))
@@ -787,7 +963,8 @@ public class OcpiCpo {
                 OcpiJson.Add(o, "message", dt)
             }
         }
-        this.enqueue(c.Party, "POST", c.ResponseUrl, o, "command result " + c.Type)
+        this.enqueue(c.Party, "POST", c.ResponseUrl, o, "command result " + c.Type, "commands")
+        return true
     }
 
     public OcpiCommand FindCommand(string id) {
@@ -807,6 +984,190 @@ public class OcpiCpo {
         Ocpi.Unlock()
         return out
     }
+
+    // ── ChargingProfiles (receiver, 2.2.1 / 2.3.0) ────
+    //   GET    /{version}/chargingprofiles/{session_id}?duration=&response_url=
+    //   PUT    /{version}/chargingprofiles/{session_id}       SetChargingProfile
+    //   DELETE /{version}/chargingprofiles/{session_id}?response_url=
+    // The direct answer is a ChargingProfileResponse; the result of the
+    // charge point is POSTed later to response_url (CompleteChargingProfile).
+    public HttpResponse profileResponse(WebContext ctx, string result, int timeout) {
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "result", result)
+        OcpiJson.PutInt(o, "timeout", timeout)
+        return this.ok(ctx, o)
+    }
+
+    // Whether `p` may act on session `s`: the eMSP of its token, or a hub.
+    public bool sessionOf(OcpiParty p, JsonValue s) {
+        let tok: JsonValue = OcpiJson.Obj(s, "cdr_token")
+        if (p.Is(OcpiJson.Str(tok, "country_code"), OcpiJson.Str(tok, "party_id"))) { return true }
+        return p.HasRole("HUB")
+    }
+
+    public HttpResponse hProfile(WebContext ctx, string type) {
+        if (!this.versionOk(ctx)) { return this.unsupported(ctx) }
+        let p: OcpiParty = this.authParty(ctx)
+        if (p == null || !p.Registered) { return this.unauthorized(ctx) }
+        let v: string = ctx.Param("v")
+        if (Ocpi.Is211(v)) {
+            return this.finish(ctx, Ocpi.Error(404, 2000, "The ChargingProfiles module is not part of OCPI 2.1.1"))
+        }
+        let r = new OcpiProfileRequest()
+        r.Type = type
+        r.Version = v
+        r.Party = p
+        r.SessionId = ctx.Param("sid")
+        if (type == "SetChargingProfile") {
+            let body: JsonValue = OcpiJson.Parse(ctx.Body)
+            if (body == null) { return this.badRequest(ctx, "body is not valid JSON") }
+            let chk: OcpiCheck = OcpiValidator.Check(v, "SetChargingProfile", body, false)
+            if (!chk.Ok) { return this.badRequest(ctx, chk.Text) }
+            r.Body = body
+            r.ResponseUrl = OcpiJson.Str(body, "response_url")
+        } else {
+            r.ResponseUrl = ctx.QueryParam("response_url")
+            if (String_Length(r.ResponseUrl) == 0) { return this.badRequest(ctx, "response_url is required") }
+            if (type == "ActiveChargingProfile") {
+                let d: string = ctx.QueryParam("duration")
+                if (String_Length(d) == 0) { return this.badRequest(ctx, "duration is required") }
+                r.Duration = String_ToInt(d)
+                if (r.Duration < 0 || String_FromInt(r.Duration) != d) { return this.badRequest(ctx, "duration: expected a non-negative integer") }
+            }
+        }
+        r.TimeoutSec = this.ProfileTimeoutSec
+        let f: Closure<OcpiProfileRequest, string> = this.OnProfile
+        if (f == null) { return this.profileResponse(ctx, "NOT_SUPPORTED", r.TimeoutSec) }
+        let s: JsonValue = this.SessionJson(r.SessionId)
+        if (s == null) { return this.profileResponse(ctx, "UNKNOWN_SESSION", r.TimeoutSec) }
+        if (!this.sessionOf(p, s)) { return this.profileResponse(ctx, "REJECTED", r.TimeoutSec) }
+        r.Session = s
+        r.Id = Ocpi.NewToken()
+        let result: string = f(r)
+        if (result == "ACCEPTED") {
+            Ocpi.Lock()
+            if (!r.Done) {
+                if (r.TimeoutSec > 0) { r.Deadline = Ocpi.MonoMs() + r.TimeoutSec * 1000 }
+                this.Profiles.Set(r.Id, r)
+            }
+            Ocpi.Unlock()
+            if (type == "SetChargingProfile") {
+                // this party may now receive ActiveChargingProfile updates
+                let o = OcpiJson.NewObject()
+                OcpiJson.PutStr(o, "country_code", p.CountryCode)
+                OcpiJson.PutStr(o, "party_id", p.PartyId)
+                OcpiJson.PutStr(o, "session_id", r.SessionId)
+                this.Store.Put("chargingprofiles", r.SessionId, Json.Encode(o), Ocpi.ParseTime(Ocpi.Now()))
+            }
+        }
+        return this.profileResponse(ctx, result, r.TimeoutSec)
+    }
+
+    // Send the result of an accepted ChargingProfiles request to the
+    // eMSP's response_url. `result` is a ChargingProfileResultType
+    // (ACCEPTED, REJECTED, UNKNOWN); `profile` (an ActiveChargingProfile,
+    // 2.2.1 shape, may be null) only goes with ActiveChargingProfile and
+    // ACCEPTED. False when the request was already completed or timed out.
+    public bool CompleteChargingProfile(OcpiProfileRequest r, string result, JsonValue profile) {
+        Ocpi.Lock()
+        let first: bool = !r.Done
+        if (first) {
+            r.Done = true
+            r.Result = result
+            if (this.Profiles.Has(r.Id)) { this.Profiles.Remove(r.Id) }
+        }
+        Ocpi.Unlock()
+        if (!first) {
+            this.Log(r.Type + " " + r.SessionId + " already completed (" + r.Result + "): " + result + " not sent")
+            return false
+        }
+        let o = OcpiJson.NewObject()
+        OcpiJson.PutStr(o, "result", result)
+        if (r.Type == "ActiveChargingProfile" && result == "ACCEPTED" && profile != null) {
+            OcpiJson.Put(o, "profile", OcpiValidator.Project(r.Version, "ActiveChargingProfile", profile))
+        }
+        this.enqueue(r.Party, "POST", r.ResponseUrl, o, r.Type + " result " + r.SessionId, "chargingprofiles")
+        return true
+    }
+
+    public List<OcpiProfileRequest> PendingChargingProfiles() {
+        let out = new List<OcpiProfileRequest>()
+        Ocpi.Lock()
+        let keys: List<string> = this.Profiles.Keys()
+        let n: int = keys.Count()
+        for i in 0..n { out.Add(this.Profiles.Get(keys.Get(i))) }
+        Ocpi.Unlock()
+        return out
+    }
+
+    // Tell the eMSP that set a profile on `sessionId` that the
+    // ActiveChargingProfile changed (PUT on its ChargingProfiles sender
+    // interface). Only for a session on which a SetChargingProfile was
+    // accepted. "" or why it was not sent.
+    public string PushActiveChargingProfile(string sessionId, JsonValue profile) {
+        let rec: string = this.Store.Get("chargingprofiles", sessionId)
+        if (String_Length(rec) == 0) { return "no SetChargingProfile accepted for session " + sessionId }
+        let o: JsonValue = OcpiJson.Parse(rec)
+        let p: OcpiParty = this.PartyOf(OcpiJson.Str(o, "country_code"), OcpiJson.Str(o, "party_id"))
+        if (p == null) { return "the party is no longer registered" }
+        if (Ocpi.Is211(p.Version)) { return "the party uses OCPI 2.1.1 (no ChargingProfiles module)" }
+        let url: string = p.EndpointUrl("chargingprofiles", "SENDER")
+        if (String_Length(url) == 0) { return "the party has no ChargingProfiles sender interface" }
+        let chk: OcpiCheck = OcpiValidator.Check("2.2.1", "ActiveChargingProfile", profile, false)
+        if (!chk.Ok) { return chk.Text }
+        var full: string = url
+        if (!String_EndsWith(full, "/")) { full = full + "/" }
+        this.enqueue(p, "PUT", full + sessionId, OcpiValidator.Project(p.Version, "ActiveChargingProfile", profile),
+            "active charging profile " + sessionId, "chargingprofiles")
+        return ""
+    }
+
+    // Commands and ChargingProfiles requests past their timeout: a
+    // command gets the result TIMEOUT; a ChargingProfiles request is
+    // dropped (ChargingProfileResultType has no timeout value: the
+    // eMSP was given the timeout in the ChargingProfileResponse). The
+    // outbox thread calls this; the number expired.
+    public int ExpireRequests() {
+        let now: int = Ocpi.MonoMs()
+        let cmds = new List<OcpiCommand>()
+        let profs = new List<OcpiProfileRequest>()
+        Ocpi.Lock()
+        let ck: List<string> = this.Commands.Keys()
+        let cn: int = ck.Count()
+        for i in 0..cn {
+            let c: OcpiCommand = this.Commands.Get(ck.Get(i))
+            if (c.Deadline > 0 && now >= c.Deadline) { cmds.Add(c) }
+        }
+        let pk: List<string> = this.Profiles.Keys()
+        let pn: int = pk.Count()
+        for i in 0..pn {
+            let r: OcpiProfileRequest = this.Profiles.Get(pk.Get(i))
+            if (r.Deadline > 0 && now >= r.Deadline) { profs.Add(r) }
+        }
+        let m: int = profs.Count()
+        for i in 0..m {
+            let r: OcpiProfileRequest = profs.Get(i)
+            r.Done = true
+            r.Result = "TIMEOUT"
+            this.Profiles.Remove(r.Id)
+            this.ProfilesTimedOut = this.ProfilesTimedOut + 1
+        }
+        Ocpi.Unlock()
+        let n: int = cmds.Count()
+        for i in 0..n {
+            let c: OcpiCommand = cmds.Get(i)
+            if (this.CompleteCommand(c, "TIMEOUT", "no answer from the charge point within " + String_FromInt(c.TimeoutSec) + " s")) {
+                this.CommandsTimedOut = this.CommandsTimedOut + 1
+                this.Log("command " + c.Type + " timed out")
+            }
+        }
+        for i in 0..m {
+            let r: OcpiProfileRequest = profs.Get(i)
+            this.Log(r.Type + " " + r.SessionId + " timed out")
+        }
+        return n + m
+    }
+
 
     // ── sender side: publishing (store + push) ────────
     public void stamp(JsonValue o) {
@@ -876,7 +1237,7 @@ public class OcpiCpo {
         if (p != null) {
             let url: string = p.EndpointUrl("sessions", "RECEIVER")
             if (String_Length(url) > 0) {
-                this.enqueue(p, "PUT", url + "/" + this.CountryCode + "/" + this.PartyId + "/" + id, this.convertOut("sessions", p.Version, s), "session " + id)
+                this.enqueue(p, "PUT", url + "/" + this.CountryCode + "/" + this.PartyId + "/" + id, this.convertOut("sessions", p.Version, s), "session " + id, "sessions")
             }
         }
         return ""
@@ -899,7 +1260,7 @@ public class OcpiCpo {
         if (p != null) {
             let url: string = p.EndpointUrl("cdrs", "RECEIVER")
             if (String_Length(url) > 0) {
-                this.enqueue(p, "POST", url, this.convertOut("cdrs", p.Version, c), "cdr " + id)
+                this.enqueue(p, "POST", url, this.convertOut("cdrs", p.Version, c), "cdr " + id, "cdrs")
             }
         }
         return ""
@@ -915,7 +1276,7 @@ public class OcpiCpo {
             if (String_Length(url) > 0) {
                 var body: JsonValue = o
                 if (method == "PUT") { body = this.convertOut(module, p.Version, o) }
-                this.enqueue(p, method, url + suffix, body, what)
+                this.enqueue(p, method, url + suffix, body, what, module)
             }
         }
     }
@@ -973,13 +1334,29 @@ public class OcpiCpo {
     }
 
     // ── outbox ────────────────────────────────────────
-    public void enqueue(OcpiParty p, string method, string url, JsonValue body, string what) {
+    // Pushes are sent by one thread, in order per party: when a push to
+    // a party fails, the following ones to that party wait for its
+    // retry. A failure is retried when it looks temporary (no answer,
+    // HTTP 5xx / 408 / 429, OCPI 3xxx / 4xxx) with an exponential
+    // backoff, at most PushMaxAttempts times; then the push is given up
+    // (Failed, counted in PushesFailed). CDR pushes are kept in the
+    // store until delivered: retried without a bound while the error is
+    // temporary, parked in Failed after a permanent one (an OCPI 2xxx
+    // error, a party that unregistered), until RetryPush or ExpirePush.
+    public void enqueue(OcpiParty p, string method, string url, JsonValue body, string what, string kind) {
         let job = new OcpiPush()
+        job.Id = Ocpi.NewToken()
         job.Party = p
+        job.ToCountry = p.CountryCode
+        job.ToParty = p.PartyId
         job.Method = method
         job.Url = url
         job.Body = body
         job.What = what
+        job.Kind = kind
+        job.Created = Ocpi.Now()
+        job.Persist = kind == "cdrs"
+        if (job.Persist) { this.Store.Put("outbox", job.Id, job.ToJson(), Ocpi.ParseTime(job.Created)) }
         Ocpi.Lock()
         this.Outbox.Add(job)
         Ocpi.Unlock()
@@ -992,30 +1369,244 @@ public class OcpiCpo {
         return n
     }
 
-    // Send what is waiting (the outbox thread calls this in a loop).
+    // Copies of the waiting pushes (with Attempts, LastError) and of the
+    // failed ones.
+    public List<OcpiPush> PendingPushes() {
+        Ocpi.Lock()
+        let out: List<OcpiPush> = OcpiCpo.copyPushes(this.Outbox)
+        Ocpi.Unlock()
+        return out
+    }
+
+    public List<OcpiPush> FailedPushes() {
+        Ocpi.Lock()
+        let out: List<OcpiPush> = OcpiCpo.copyPushes(this.Failed)
+        Ocpi.Unlock()
+        return out
+    }
+
+    public static List<OcpiPush> copyPushes(List<OcpiPush> l) {
+        let out = new List<OcpiPush>()
+        let n: int = l.Count()
+        for i in 0..n { out.Add(l.Get(i)) }
+        return out
+    }
+
+    // Index of push `id` in `l`, -1 when absent.
+    public static int pushIndex(List<OcpiPush> l, string id) {
+        let n: int = l.Count()
+        for i in 0..n {
+            let j: OcpiPush = l.Get(i)
+            if (j.Id == id) { return i }
+        }
+        return -1
+    }
+
+    // Put a failed push back on the outbox (attempts reset). False when
+    // there is no failed push `id`.
+    public bool RetryPush(string id) {
+        Ocpi.Lock()
+        let i: int = OcpiCpo.pushIndex(this.Failed, id)
+        var j: OcpiPush = null
+        if (i >= 0) {
+            j = this.Failed.Get(i)
+            this.Failed.RemoveAt(i)
+            j.Failed = false
+            j.Attempts = 0
+            j.NextAt = 0
+            this.Outbox.Add(j)
+        }
+        Ocpi.Unlock()
+        if (j == null) { return false }
+        if (j.Persist) { this.Store.Put("outbox", j.Id, j.ToJson(), Ocpi.ParseTime(j.Created)) }
+        return true
+    }
+
+    public int RetryFailedPushes() {
+        let l: List<OcpiPush> = this.FailedPushes()
+        var n: int = 0
+        let m: int = l.Count()
+        for i in 0..m {
+            let j: OcpiPush = l.Get(i)
+            if (this.RetryPush(j.Id)) { n = n + 1 }
+        }
+        return n
+    }
+
+    // Drop a push, waiting or failed, for good (the only way a CDR push
+    // leaves the outbox undelivered). False when there is no push `id`.
+    public bool ExpirePush(string id) {
+        Ocpi.Lock()
+        var j: OcpiPush = null
+        let i: int = OcpiCpo.pushIndex(this.Failed, id)
+        if (i >= 0) {
+            j = this.Failed.Get(i)
+            this.Failed.RemoveAt(i)
+        } else {
+            let k: int = OcpiCpo.pushIndex(this.Outbox, id)
+            if (k >= 0) {
+                j = this.Outbox.Get(k)
+                this.Outbox.RemoveAt(k)
+            }
+        }
+        if (j != null) {
+            j.Expired = true
+            this.PushesExpired = this.PushesExpired + 1
+        }
+        Ocpi.Unlock()
+        if (j == null) { return false }
+        if (j.Persist) { this.Store.Delete("outbox", j.Id) }
+        this.Log("push expired: " + j.What)
+        return true
+    }
+
+    // Load the pushes kept in the store (CDRs not yet delivered); call
+    // once at start, after LoadParties. The number loaded.
+    public int LoadOutbox() {
+        let page: OcpiPage = this.Store.All("outbox")
+        let n: int = page.Items.Count()
+        var k: int = 0
+        for i in 0..n {
+            let j: OcpiPush = OcpiPush.FromJson(page.Items.Get(i))
+            if (j != null) {
+                Ocpi.Lock()
+                if (OcpiCpo.pushIndex(this.Outbox, j.Id) < 0 && OcpiCpo.pushIndex(this.Failed, j.Id) < 0) {
+                    if (j.Failed) { this.Failed.Add(j) } else { this.Outbox.Add(j) }
+                    k = k + 1
+                }
+                Ocpi.Unlock()
+            }
+        }
+        return k
+    }
+
+    // Whether a failed call is worth retrying.
+    public static bool Retryable(OcpiResult r) {
+        let h: int = r.HttpStatus
+        if (h == 0 || h >= 500 || h == 408 || h == 429) { return true }
+        if (h >= 200 && h < 300) {
+            return r.StatusCode == 0 || r.StatusCode >= 3000
+        }
+        return false
+    }
+
+    // Delay before the next attempt after `attempts` failed ones.
+    public int RetryDelayMs(int attempts) {
+        var d: int = this.PushBaseDelayMs
+        var i: int = 1
+        while (i < attempts && d < this.PushMaxDelayMs) {
+            d = d * 2
+            i = i + 1
+        }
+        if (d > this.PushMaxDelayMs) { d = this.PushMaxDelayMs }
+        return d
+    }
+
+    public void removeQueued(OcpiPush j) {
+        Ocpi.Lock()
+        let i: int = OcpiCpo.pushIndex(this.Outbox, j.Id)
+        if (i >= 0) { this.Outbox.RemoveAt(i) }
+        Ocpi.Unlock()
+    }
+
+    public void giveUp(OcpiPush j) {
+        j.Failed = true
+        this.PushesFailed = this.PushesFailed + 1
+        this.LastPushError = j.What + ": " + j.LastError
+        if (j.Persist) {
+            this.Log("push failed, kept for RetryPush / ExpirePush: " + this.LastPushError)
+        } else {
+            this.Log("push failed: " + this.LastPushError)
+        }
+        Ocpi.Lock()
+        let i: int = OcpiCpo.pushIndex(this.Outbox, j.Id)
+        if (i >= 0) { this.Outbox.RemoveAt(i) }
+        let expired: bool = j.Expired
+        if (!expired) {
+            this.Failed.Add(j)
+            // keep the last MaxFailedKept given-up pushes (parked CDRs stay)
+            var others: int = 0
+            let n: int = this.Failed.Count()
+            for k in 0..n {
+                let f: OcpiPush = this.Failed.Get(k)
+                if (!f.Persist) { others = others + 1 }
+            }
+            var at: int = 0
+            while (others > this.MaxFailedKept && at < this.Failed.Count()) {
+                let f: OcpiPush = this.Failed.Get(at)
+                if (!f.Persist) {
+                    this.Failed.RemoveAt(at)
+                    others = others - 1
+                } else {
+                    at = at + 1
+                }
+            }
+        }
+        Ocpi.Unlock()
+        if (j.Persist && !expired) { this.Store.Put("outbox", j.Id, j.ToJson(), Ocpi.ParseTime(j.Created)) }
+    }
+
+    // One attempt. True when the push left the queue (delivered or
+    // given up), false when it waits for a retry.
+    public bool sendPush(OcpiPush j) {
+        // the party as it is now (its tokens may have changed)
+        let p: OcpiParty = this.PartyOf(j.ToCountry, j.ToParty)
+        if (p == null) {
+            j.LastError = "the party " + j.ToCountry + "/" + j.ToParty + " is no longer registered"
+            this.giveUp(j)
+            return true
+        }
+        let c: OcpiClient = OcpiClient.For(p, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
+        let r: OcpiResult = c.Call(j.Method, j.Url, j.Body)
+        j.Attempts = j.Attempts + 1
+        j.LastStatus = r.HttpStatus
+        if (r.Ok()) {
+            this.PushesSent = this.PushesSent + 1
+            this.removeQueued(j)
+            if (j.Persist && !j.Expired) { this.Store.Delete("outbox", j.Id) }
+            return true
+        }
+        j.LastError = r.Describe()
+        if (OcpiCpo.Retryable(r) && (j.Persist || j.Attempts < this.PushMaxAttempts)) {
+            let d: int = this.RetryDelayMs(j.Attempts)
+            j.NextAt = Ocpi.MonoMs() + d
+            this.PushRetries = this.PushRetries + 1
+            this.LastPushError = j.What + ": " + j.LastError
+            this.Log("push failed (attempt " + String_FromInt(j.Attempts) + "), retry in " + String_FromInt(d) + " ms: " + this.LastPushError)
+            if (j.Persist && !j.Expired) { this.Store.Put("outbox", j.Id, j.ToJson(), Ocpi.ParseTime(j.Created)) }
+            return false
+        }
+        this.giveUp(j)
+        return true
+    }
+
+    // Send what is due (the outbox thread calls this in a loop). The
+    // number of attempts made.
     public int FlushOutbox() {
         Ocpi.Lock()
-        let jobs: List<OcpiPush> = this.Outbox
-        this.Outbox = new List<OcpiPush>()
+        let jobs: List<OcpiPush> = OcpiCpo.copyPushes(this.Outbox)
         this.OutboxBusy = jobs.Count() > 0
         Ocpi.Unlock()
+        let now: int = Ocpi.MonoMs()
+        let blocked = new Map<string, bool>()
+        var done: int = 0
         let n: int = jobs.Count()
         for i in 0..n {
             let j: OcpiPush = jobs.Get(i)
-            let c: OcpiClient = OcpiClient.For(j.Party, this.CountryCode, this.PartyId).WithTimeoutMs(this.ClientTimeoutMs)
-            let r: OcpiResult = c.Call(j.Method, j.Url, j.Body)
-            if (r.Ok()) {
-                this.PushesSent = this.PushesSent + 1
-            } else {
-                this.PushesFailed = this.PushesFailed + 1
-                this.LastPushError = j.What + ": " + r.Describe()
-                this.Log("push failed: " + this.LastPushError)
+            let key: string = j.ToCountry + "/" + j.ToParty
+            if (!blocked.Has(key) && !j.Expired) {
+                if (j.NextAt > now) {
+                    blocked.Set(key, true)
+                } else {
+                    done = done + 1
+                    if (!this.sendPush(j)) { blocked.Set(key, true) }
+                }
             }
         }
         Ocpi.Lock()
         this.OutboxBusy = false
         Ocpi.Unlock()
-        return n
+        return done
     }
 
     // Wait until the outbox is empty and idle (tests, shutdown).
@@ -1042,6 +1633,16 @@ public class OcpiCpo {
             return 0
         }
         Threading.ThreadSpawn(loop, 0)
+        // timeouts on their own thread: a slow party (a push waiting for
+        // ClientTimeoutMs) does not delay them
+        let timer = (arg: int) => {
+            while (cpo.OutboxRunning) {
+                cpo.ExpireRequests()
+                Ocpi.SleepMs(50)
+            }
+            return 0
+        }
+        Threading.ThreadSpawn(timer, 0)
     }
 
     // ── the HTTP application ──────────────────────────
@@ -1082,6 +1683,9 @@ public class OcpiCpo {
         app.Put(b + "/:v/tokens/:cc/:pid/:uid", (ctx: WebContext) => { return cpo.hTokenPut(ctx) })
         app.Patch(b + "/:v/tokens/:cc/:pid/:uid", (ctx: WebContext) => { return cpo.hTokenPatch(ctx) })
         app.Post(b + "/:v/commands/:cmd", (ctx: WebContext) => { return cpo.hCommand(ctx) })
+        app.Get(b + "/:v/chargingprofiles/:sid", (ctx: WebContext) => { return cpo.hProfile(ctx, "ActiveChargingProfile") })
+        app.Put(b + "/:v/chargingprofiles/:sid", (ctx: WebContext) => { return cpo.hProfile(ctx, "SetChargingProfile") })
+        app.Delete(b + "/:v/chargingprofiles/:sid", (ctx: WebContext) => { return cpo.hProfile(ctx, "ClearProfile") })
     }
 
     // Serve on `port` (one thread per connection) with the outbox

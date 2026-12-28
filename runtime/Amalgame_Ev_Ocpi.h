@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
 #include <pthread.h>
 #ifndef _WIN32
 #include <fcntl.h>
@@ -212,9 +213,12 @@ __attribute__((weak)) pthread_mutex_t amocpi_lock_m = PTHREAD_MUTEX_INITIALIZER;
 static inline void amocpi_lock(void) { pthread_mutex_lock(&amocpi_lock_m); }
 static inline void amocpi_unlock(void) { pthread_mutex_unlock(&amocpi_lock_m); }
 
+/* The whole delay: nanosleep returns early on a signal (the garbage
+ * collector stops the threads with signals), sleep the rest. */
 static inline void amocpi_sleep_ms(int64_t ms) {
     struct timespec ts = { (time_t)(ms / 1000), (long)((ms % 1000) * 1000000) };
-    nanosleep(&ts, NULL);
+    struct timespec rem;
+    while (nanosleep(&ts, &rem) != 0 && errno == EINTR) { ts = rem; }
 }
 
 #endif
