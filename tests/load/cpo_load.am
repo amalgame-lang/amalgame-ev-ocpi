@@ -1,0 +1,195 @@
+// CPO for tests/load/loadgen.py: the OCPI interfaces under /ocpi, seeded
+// with generated Locations, Sessions and CDRs (in-memory store), token A
+// LOAD-A-<n> for n = 1..emsps, and /admin routes (no authentication, load
+// tests only):
+//
+//   POST /admin/status?rate=R   EVSE status changes per second made by the
+//                               CPO itself (each one is PATCHed to every
+//                               registered eMSP through the outbox)
+//   GET  /admin/stats           pushes sent / failed, outbox size, ...
+//
+//   cpo_load <port> <locations> <sessions> <cdrs> <emsps> [max_limit]
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Web
+import Amalgame.Threading
+import Amalgame.Ev.Ocpi
+
+public class Load {
+    public Cpo:      OcpiCpo
+    public Rate:     int        // status changes per second
+    public Changes:  int        // made so far
+    public Failures: int
+    public Locations: int
+
+    public Load(OcpiCpo cpo, int locations) {
+        this.Cpo = cpo
+        this.Rate = 0
+        this.Changes = 0
+        this.Failures = 0
+        this.Locations = locations
+    }
+
+    // Rate status changes per second on successive locations, paced on the
+    // monotonic clock (a sleep can end early: the collector's signals
+    // interrupt it), catching up when the thread was held back.
+    public void Run() {
+        var next: int = 0
+        var flip: bool = false
+        var t0: int = Ocpi.MonoMs()
+        var done: int = 0
+        var rate: int = 0
+        while (true) {
+            Ocpi.SleepMs(20)
+            if (this.Rate != rate) {
+                rate = this.Rate
+                t0 = Ocpi.MonoMs()
+                done = 0
+            }
+            let due: int = (Ocpi.MonoMs() - t0) * rate / 1000
+            let n: int = due - done
+            done = due
+            for k in 0..n {
+                next = next + 1
+                if (next > this.Locations) {
+                    next = 1
+                    flip = !flip
+                }
+                var st: string = "CHARGING"
+                if (flip) { st = "AVAILABLE" }
+                let si: string = String_FromInt(next)
+                let err: string = this.Cpo.SetEvseStatus("LOC-" + si, "EVSE-" + si + "-1", st)
+                if (String_Length(err) > 0) { this.Failures = this.Failures + 1 }
+                this.Changes = this.Changes + 1
+            }
+        }
+    }
+}
+
+public class Program {
+    public static JsonValue Loc(int i, string now) {
+        let si: string = String_FromInt(i)
+        let c = new OcpiConnector()
+        c.SetId("1").SetStandard("IEC_62196_T2").SetFormat("SOCKET").SetPowerType("AC_3_PHASE")
+        c.SetMaxVoltage(230).SetMaxAmperage(32).AddTariffIds("TARIFF-1").SetLastUpdated(now)
+        let c2 = new OcpiConnector()
+        c2.SetId("2").SetStandard("IEC_62196_T2_COMBO").SetFormat("CABLE").SetPowerType("DC")
+        c2.SetMaxVoltage(800).SetMaxAmperage(200).SetLastUpdated(now)
+        let e = new OcpiEVSE()
+        e.SetUid("EVSE-" + si + "-1").SetEvseId("FR*AMA*E" + si + "1").SetStatus("AVAILABLE")
+        e.AddCapabilities("REMOTE_START_STOP_CAPABLE").AddCapabilities("RFID_READER").AddConnectors(c).AddConnectors(c2).SetLastUpdated(now)
+        let e2 = new OcpiEVSE()
+        e2.SetUid("EVSE-" + si + "-2").SetEvseId("FR*AMA*E" + si + "2").SetStatus("AVAILABLE")
+        e2.AddCapabilities("REMOTE_START_STOP_CAPABLE").AddConnectors(c).SetLastUpdated(now)
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let l = new OcpiLocation()
+        l.SetId("LOC-" + si).SetPublish(true).SetName("Site " + si).SetAddress(si + " rue de Rivoli")
+        l.SetCity("Paris").SetPostalCode("75001").SetCountry("FRA").SetCoordinates(g)
+        l.SetParkingType("PARKING_LOT").SetTimeZone("Europe/Paris").AddEvses(e).AddEvses(e2).SetLastUpdated(now)
+        return l.Raw
+    }
+
+    public static OcpiCdrToken Tok(string uid) {
+        let t = new OcpiCdrToken()
+        t.SetCountryCode("NL").SetPartyId("EXT").SetUid(uid).SetType("RFID").SetContractId("NL-EXT-C" + uid)
+        return t
+    }
+
+    public static JsonValue Session(string id, string start, string now) {
+        let s = new OcpiSession()
+        s.SetId(id).SetStartDateTime(start).SetEndDateTime(now).SetKwh(11.5).SetCdrToken(Program.Tok("U-" + id))
+        s.SetAuthMethod("WHITELIST").SetLocationId("LOC-1").SetEvseUid("EVSE-1-1").SetConnectorId("1")
+        s.SetCurrency("EUR").SetStatus("COMPLETED").SetLastUpdated(now)
+        let tc = new OcpiPrice()
+        tc.SetExclVat(2.88).SetInclVat(3.45)
+        s.SetTotalCost(tc)
+        return s.Raw
+    }
+
+    public static JsonValue Cdr(string id, string start, string end) {
+        let g = new OcpiGeoLocation()
+        g.SetLatitude("48.856").SetLongitude("2.352")
+        let cl = new OcpiCdrLocation()
+        cl.SetId("LOC-1").SetAddress("1 rue de Rivoli").SetCity("Paris").SetPostalCode("75001").SetCountry("FRA")
+        cl.SetCoordinates(g).SetEvseUid("EVSE-1-1").SetEvseId("FR*AMA*E11").SetConnectorId("1")
+        cl.SetConnectorStandard("IEC_62196_T2").SetConnectorFormat("SOCKET").SetConnectorPowerType("AC_3_PHASE")
+        let d = new OcpiCdrDimension()
+        d.SetType("ENERGY").SetVolume(12.5)
+        let p = new OcpiChargingPeriod()
+        p.SetStartDateTime(start).AddDimensions(d)
+        let tc = new OcpiPrice()
+        tc.SetExclVat(3.13).SetInclVat(3.75)
+        let c = new OcpiCDR()
+        c.SetId(id).SetStartDateTime(start).SetEndDateTime(end).SetCdrToken(Program.Tok("U-" + id))
+        c.SetAuthMethod("WHITELIST").SetCdrLocation(cl).SetCurrency("EUR").AddChargingPeriods(p)
+        c.SetTotalCost(tc).SetTotalEnergy(12.5).SetTotalTime(1.25).SetLastUpdated(end)
+        return c.Raw
+    }
+
+    public static HttpResponse J(JsonValue o) { return HttpResponse.New().Json(Json.Encode(o)) }
+
+    public static void Main() {
+        let port: int = String_ToInt(Args_Get(1))
+        let nloc: int = String_ToInt(Args_Get(2))
+        let nsess: int = String_ToInt(Args_Get(3))
+        let ncdr: int = String_ToInt(Args_Get(4))
+        let nemsp: int = String_ToInt(Args_Get(5))
+        var maxLimit: int = 100
+        if (String_Length(Args_Get(6)) > 0) { maxLimit = String_ToInt(Args_Get(6)) }
+        let base: string = "http://127.0.0.1:" + String_FromInt(port) + "/ocpi"
+        let cpo: OcpiCpo = OcpiCpo.New("FR", "AMA", "Amalgame Load CPO", base)
+        cpo.WithMaxLimit(maxLimit).WithClientTimeoutMs(10000)
+        for i in 1..(nemsp + 1) {
+            cpo.AllowTokenA("LOAD-A-" + String_FromInt(i), "Load eMSP " + String_FromInt(i))
+        }
+        let day0: int = Ocpi.ParseTime("2026-01-01T00:00:00Z")
+        let t0: int = Ocpi.MonoMs()
+        for i in 1..(nloc + 1) {
+            let err: string = cpo.PutLocation(Program.Loc(i, Ocpi.IsoOf(day0 + i * 60)))
+            if (String_Length(err) > 0) { Console.WriteLine("seed location: " + err) }
+        }
+        for i in 1..(nsess + 1) {
+            let t: string = Ocpi.IsoOf(day0 + i * 60)
+            let err: string = cpo.PutSession(Program.Session("S-" + String_FromInt(i), t, t))
+            if (String_Length(err) > 0) { Console.WriteLine("seed session: " + err) }
+        }
+        for i in 1..(ncdr + 1) {
+            let err: string = cpo.PutCdr(Program.Cdr("CDR-" + String_FromInt(i), Ocpi.IsoOf(day0 + i * 60), Ocpi.IsoOf(day0 + i * 60 + 3600)))
+            if (String_Length(err) > 0) { Console.WriteLine("seed cdr: " + err) }
+        }
+        Console.WriteLine("seeded " + String_FromInt(nloc) + " locations, " + String_FromInt(nsess) + " sessions, "
+            + String_FromInt(ncdr) + " CDRs in " + String_FromInt(Ocpi.MonoMs() - t0) + " ms")
+
+        let load = new Load(cpo, nloc)
+        let runner = (x: int) => {
+            load.Run()
+            return 0
+        }
+        Threading.ThreadSpawn(runner, 0)
+
+        let app: WebApp = cpo.App()
+        app.Post("/admin/status", (ctx: WebContext) => {
+            load.Rate = String_ToInt(ctx.QueryParam("rate"))
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutInt(o, "rate", load.Rate)
+            return Program.J(o)
+        })
+        app.Get("/admin/stats", (ctx: WebContext) => {
+            let o = OcpiJson.NewObject()
+            OcpiJson.PutInt(o, "pushes_sent", cpo.PushesSent)
+            OcpiJson.PutInt(o, "pushes_failed", cpo.PushesFailed)
+            OcpiJson.PutStr(o, "last_push_error", cpo.LastPushError)
+            OcpiJson.PutInt(o, "outbox", cpo.OutboxSize())
+            OcpiJson.PutInt(o, "parties", cpo.RegisteredParties().Count())
+            OcpiJson.PutInt(o, "status_changes", load.Changes)
+            OcpiJson.PutInt(o, "status_failures", load.Failures)
+            return Program.J(o)
+        })
+        Console.WriteLine("cpo_load listening on " + String_FromInt(port))
+        cpo.ServeApp(app, port)
+    }
+}
