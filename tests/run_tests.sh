@@ -27,6 +27,9 @@ BUILD_DIR="$(mktemp -d -t ocpi-tests-XXXXXX)"
 PIDS=""
 cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
+# amc writes package objects to $TMPDIR/amc-pkg-<version>-<name>.o: a
+# private TMPDIR keeps concurrent builds of other checkouts out
+export TMPDIR="$BUILD_DIR"
 
 GREEN='\033[0;32m'; RED='\033[0;31m'; NC='\033[0m'
 PASS=0; FAIL=0
@@ -134,9 +137,11 @@ echo; echo "── OCPP <-> OCPI bridge (examples/bridge) ──"
 if [[ "$OPT" == *amalgame-ev-ocpp* ]] && [[ "$OPT" == *amalgame-net-websocket* ]] && build bridge "$PKG_ROOT/examples/bridge"; then
     echo -e "  ${GREEN}PASS${NC} examples/bridge builds"; PASS=$((PASS + 1))
     cp "$SCRIPT_DIR/bridge_test.py" "$PROJ/"
+    STATION=""
+    if build bridge_station; then STATION="$PROJ/bridge_station"; fi
     OCPP_PORT=$((P0 + 2)) OCPI_PORT=$((P0 + 3)) OCPI_TOKEN_A=BRIDGE-A "$PROJ/bridge" > "$BUILD_DIR/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
     wait_port $((P0 + 3))
-    OUT="$(cd "$PROJ" && timeout 120 python3 bridge_test.py $((P0 + 3)) $((P0 + 16)) $((P0 + 2)) 2>&1)"
+    OUT="$(cd "$PROJ" && timeout 180 python3 bridge_test.py $((P0 + 3)) $((P0 + 16)) $((P0 + 2)) $STATION 2>&1)"
     tally "$OUT"
     echo "$OUT" | grep -E '^PASS: [0-9]+ FAIL: 0$' >/dev/null || { echo -e "${RED}FAIL${NC} bridge_test.py did not pass"; echo "$OUT" | tail -3; FAIL=$((FAIL + 1)); }
     kill "$BPID" 2>/dev/null

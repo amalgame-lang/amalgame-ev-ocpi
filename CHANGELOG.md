@@ -29,6 +29,29 @@
   failed attempt).
 - `Ocpi.SleepMs` sleeps the whole delay (a sleep interrupted by a signal of
   the garbage collector returned early).
+- Bridge example with OCPP 2.0.1 and 2.1 stations (tested with the
+  amalgame-ev-ocpp `StationSim` through `tests/bridge_station.am`):
+  - session ids `<station>-<tx>`, or a UUID kept in the store when that
+    exceeds the 36 characters of an OCPI id (2.x UUID transaction ids made
+    the Session invalid); STOP_SESSION and charging profiles find the
+    station, EVSE and transaction through the bridge's transactions (or
+    the stored Session), never by splitting the id; a TxProfile carries
+    the string transaction id in 2.x;
+  - TransactionEvent: the EVSE of the first event is kept, the Session is
+    published once a token is known, the answer carries `idTokenInfo` from
+    the eMSPs' tokens, an event without meter values keeps the energy;
+  - energy: Energy.Active.Import.Register only (no phase, Wh / kWh, 2.x
+    multiplier) minus the first reading; 1.6 subtracts `meterStart` (the
+    absolute register was published) and StopTransaction keeps the
+    transaction's connector (was 1);
+  - START_SESSION: RequestStartTransaction with a `remoteStartId`; the
+    transaction quoting it (1.6: the same idTag) gets the command's token,
+    `auth_method` COMMAND and `authorization_reference`; UNLOCK_CONNECTOR
+    passes the connector id.
+- Load test (`tests/load/`, `docs/load.md`): fake eMSPs pulling the lists
+  and pushing tokens while the CPO pushes EVSE status changes.
+- `tests/run_tests.sh` builds with a private `TMPDIR` (amc's package
+  objects in `$TMPDIR` are shared by concurrent builds).
 
 ## v0.1.0
 
