@@ -145,15 +145,46 @@ parties through one connection (the headers are sent and echoed only).
 - `examples/pg-store/pg_cpo.am` — CPO with a PostgreSQL store (database
   `ocpi` in the tests); undelivered CDR pushes survive a restart.
 - `examples/bridge/bridge.am` — an OCPP CSMS (amalgame-ev-ocpp) that is
-  also an OCPI CPO: station status → EVSE status, transactions → Sessions
-  and CDRs, `Authorize` against the tokens pushed by eMSPs, OCPI
-  START_SESSION / STOP_SESSION / UNLOCK_CONNECTOR → OCPP calls whose answers
-  become the command results; RESERVE_NOW / CANCEL_RESERVATION →
-  ReserveNow / CancelReservation; OCPI SetChargingProfile / ClearProfile /
-  GET ActiveChargingProfile → OCPP SetChargingProfile (a TxProfile of the
-  session's transaction) / ClearChargingProfile / GetCompositeSchedule
-  (OCPP 1.6 and 2.x payloads; the test drives 1.6). The CSMS fibers and
-  the OCPI threads meet through the store and queues drained on a fiber.
+  also an OCPI CPO, for 1.6, 2.0.1 and 2.1 stations: station status → EVSE
+  status, transactions → Sessions and CDRs, `Authorize` against the tokens
+  pushed by eMSPs, OCPI START_SESSION / STOP_SESSION / UNLOCK_CONNECTOR →
+  OCPP calls whose answers become the command results; RESERVE_NOW /
+  CANCEL_RESERVATION → ReserveNow / CancelReservation; OCPI
+  SetChargingProfile / ClearProfile / GET ActiveChargingProfile → OCPP
+  SetChargingProfile (a TxProfile of the session's transaction) /
+  ClearChargingProfile / GetCompositeSchedule. The CSMS fibers and the
+  OCPI threads meet through the store and queues drained on a fiber.
+
+  | OCPP | 1.6 | 2.0.1 / 2.1 |
+  |---|---|---|
+  | EVSE status | StatusNotification `connectorId` → EVSE `<station>-<n>` | StatusNotification `evseId` (Occupied → CHARGING) |
+  | Session start | StartTransaction (`meterStart`) | TransactionEvent Started; published once a token is known (cable plugged in first, token later) |
+  | Energy | MeterValues: Energy.Active.Import.Register − meterStart | TransactionEvent `meterValue`: same measurand (no phase), Wh / kWh, `unitOfMeasure.multiplier`, minus the first reading; kept when an event has none |
+  | Session end | StopTransaction → COMPLETED + CDR | TransactionEvent Ended → COMPLETED + CDR; the EVSE of the first event is kept |
+  | Token check | Authorize | Authorize, and `idTokenInfo` in the TransactionEvent answer (Accepted / Blocked / Invalid) |
+  | START_SESSION | RemoteStartTransaction; the StartTransaction with that idTag gets the command's token | RequestStartTransaction with `remoteStartId` (RFID → ISO14443, other types → Central); the TransactionEvent quoting it gets the command's token |
+  | STOP_SESSION | RemoteStopTransaction | RequestStopTransaction (string transaction id) |
+  | UNLOCK_CONNECTOR | UnlockConnector | UnlockConnector (`evseId`, `connectorId`) |
+  | RESERVE_NOW / CANCEL_RESERVATION | ReserveNow (`reservationId` an integer) / CancelReservation | ReserveNow (`id`, `idToken` Central, `evseId`) / CancelReservation |
+  | Charging profiles on a session | SetChargingProfile `csChargingProfiles` TxProfile (`transactionId` a number), ClearChargingProfile, GetCompositeSchedule (`connectorId`) | SetChargingProfile `chargingProfile` TxProfile (`transactionId` the string id), ClearChargingProfile, GetCompositeSchedule (`evseId`) |
+
+  Sessions started by START_SESSION have `auth_method` COMMAND and the
+  command's `authorization_reference`. Session ids are
+  `<station>-<transaction id>`, or a UUID when that would exceed the 36
+  characters of an OCPI id (2.x UUID transaction ids); the mapping is kept
+  in the store (the example uses the in-memory store), and commands and
+  charging profiles find the station, EVSE and transaction through it,
+  never by splitting the id. Not mapped: several connectors per EVSE (one
+  connector "1" is published, the last connector status wins),
+  `chargingState` (SuspendedEV… stay CHARGING), `offline: true` events
+  (handled like the others), cost (a fixed example price), real-time
+  authorization (tokens must be pushed or pulled beforehand), state across
+  a restart of the bridge beyond what the store keeps (running
+  transactions, pending remote starts, profile and reservation ids).
+- Running a CSMS in production (build, systemd, TLS and security profiles,
+  reverse proxy, PostgreSQL, sizing, OCPI onboarding, upgrades): see the
+  [deployment guide](https://github.com/amalgame-lang/amalgame-ev-ocpp/blob/main/docs/deployment.md)
+  of amalgame-ev-ocpp.
 
 ## Tests
 
@@ -178,11 +209,47 @@ non-zero on any failure:
 - `pg_test.py` — the PostgreSQL store across restarts, including a CDR
   push queued while the eMSP is down and delivered after a restart (13
   checks, when `psql` reaches a database);
-- `bridge_test.py` — an OCPP 1.6 station and a 2.2.1 eMSP around the
-  bridge, charging profiles and reservations included (39 checks).
+- `bridge_test.py` — a 2.2.1 eMSP around the bridge with an OCPP 1.6
+  station (written in the test) and 2.0.1 and 2.1 stations (amalgame-ev-ocpp
+  `StationSim`, driven line by line through `tests/bridge_station.am`):
+  status, Authorize, local and remote-started sessions with UUID and short
+  transaction ids, energy, CDRs, the commands, reservations, charging
+  profiles (117 checks).
 
-Result on WSL2 Debian, amc 0.9.5 and 0.9.6: 453 passed, 0 failed
+Result on WSL2 Debian, amc 0.9.5 and 0.9.6: 529 passed, 0 failed
 (PostgreSQL test included).
+
+`tests/run_tests.sh` gives its builds a private `TMPDIR`: amc writes
+package objects to `$TMPDIR/amc-pkg-<amc version>-<name>.o`, and two
+concurrent builds of different revisions of this package with the same
+amc can otherwise link each other's objects (seen as crashes).
+It also fails when one of its ports is already taken: the servers listen
+with SO_REUSEPORT, so a second server on a busy port (a concurrent run on
+the same `OCPI_TEST_PORT`, a server left over by an earlier run) binds
+without an error and shares the connections with the first one.
+
+### Load
+
+`tests/load/run_load.sh [amc] <locations> <emsps> <seconds> <status_rate>`:
+N fake eMSPs register, pull the paginated Locations / Sessions / CDRs and
+push Tokens while the CPO pushes EVSE status changes. Summary (WSL 2, a
+shared 12-thread laptop, amc 0.9.6, measured on v0.1.0; details and
+analysis in [docs/load.md](docs/load.md)):
+
+| Locations | eMSPs | Requests/s | p50 / p99 | CPO RSS | Errors |
+|---|---|---|---|---|---|
+| 1 000 | 1 | 78 | 12 / 43 ms | 70 MB | 0 |
+| 1 000 | 10 | 36 | 247 / 668 ms | 240 MB | 0 |
+| 1 000 | 50 | 27 | 1.7 / 5.0 s | 950 MB | 0 |
+| 10 000 | 10 | 33 | 297 / 662 ms | 337 MB | 0 |
+| 10 000 | 50 | 26 | 2.0 / 5.3 s | 850 MB | 0 |
+
+List requests are bound by the garbage collector: the standard JSON
+parser allocates about 280 bytes per byte parsed and every page parses
+its 100 stored objects, so more concurrent eMSPs bring less throughput.
+A 15-minute run (10 000 Locations, 10 eMSPs at a gentler pace, 107
+status pushes/s) had no error, no failed push and a flat RSS (231.5 to
+233.9 MB).
 
 ## Generated code
 
@@ -193,6 +260,8 @@ Result on WSL2 Debian, amc 0.9.5 and 0.9.6: 453 passed, 0 failed
 
 ## Notes for amc 0.9.5 and 0.9.6
 
+- A class whose fields are used before its declaration in the same file
+  does not compile with amc 0.9.5 (incomplete C type): declare it first.
 - A lambda cannot call a static method of its own enclosing class (C
   compile error); call it through an instance method or another class.
 - A variable captured only by a lambda nested in another lambda is not

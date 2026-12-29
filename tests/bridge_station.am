@@ -1,0 +1,155 @@
+// A station (amalgame-ev-ocpp StationSim) driven line by line on stdin,
+// for tests/bridge_test.py. One JSON line answers each command:
+//
+//   connect <id> <version> <port>   -> {"ok", "status", "version"}
+//   call <Action> <json payload>    -> {"ok", "payload", "error"}
+//   pump <ms>                       -> {"received": [[action, payload], ...]}
+//                                      (CSMS calls answered meanwhile;
+//                                      also those answered during "call")
+//   answer <Action> <json>          -> {"ok"}: the answer to that CSMS call
+//   quit
+//
+// The recorded CSMS calls (start / stop, unlock, charging profiles,
+// reservations) are answered Accepted (Unlocked for UnlockConnector)
+// unless "answer" set one.
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Ev.Ocpp
+
+public class Shell {
+    public Sim:      StationSim
+    public Seen:     JsonValue
+    public Answers:  Map<string, JsonValue>
+
+    public Shell() {
+        this.Sim = null
+        this.Seen = OcppJson.NewArray()
+        this.Answers = new Map<string, JsonValue>()
+    }
+
+    public JsonValue Got(OcppRequest req) {
+        let e = OcppJson.NewArray()
+        e.AppendItem(Json.OfString(req.Action))
+        e.AppendItem(req.Payload)
+        this.Seen.AppendItem(e)
+        if (this.Answers.Has(req.Action)) { return this.Answers.Get(req.Action) }
+        let p = OcppJson.NewObject()
+        if (req.Action == "UnlockConnector") {
+            OcppJson.PutStr(p, "status", "Unlocked")
+        } else {
+            OcppJson.PutStr(p, "status", "Accepted")
+        }
+        return p
+    }
+
+    public void Reply(JsonValue o) {
+        Console.WriteLine(Json.Encode(o))
+        Console.Flush()
+    }
+
+    public static string Word(string line, int n) {
+        var rest: string = line
+        var i: int = 0
+        while (i < n) {
+            let sp: int = String_IndexOf(rest, " ")
+            if (sp < 0) { return "" }
+            rest = String_Substring(rest, sp + 1, -1)
+            i = i + 1
+        }
+        let sp2: int = String_IndexOf(rest, " ")
+        if (sp2 < 0) { return rest }
+        return String_Substring(rest, 0, sp2)
+    }
+
+    // everything after the n-th space
+    public static string Tail(string line, int n) {
+        var rest: string = line
+        var i: int = 0
+        while (i < n) {
+            let sp: int = String_IndexOf(rest, " ")
+            if (sp < 0) { return "" }
+            rest = String_Substring(rest, sp + 1, -1)
+            i = i + 1
+        }
+        return rest
+    }
+
+    public void Connect(string id, string version, int port) {
+        let sim = new StationSim(id, version)
+        let sh = this
+        let h = (req: OcppRequest) => { return sh.Got(req) }
+        sim.On("RequestStartTransaction", h)
+        sim.On("RequestStopTransaction", h)
+        sim.On("RemoteStartTransaction", h)
+        sim.On("RemoteStopTransaction", h)
+        sim.On("UnlockConnector", h)
+        sim.On("SetChargingProfile", h)
+        sim.On("ClearChargingProfile", h)
+        sim.On("GetCompositeSchedule", h)
+        sim.On("ReserveNow", h)
+        sim.On("CancelReservation", h)
+        let ok: bool = sim.Connect("127.0.0.1", port, "/ocpp/")
+        this.Sim = sim
+        let o = OcppJson.NewObject()
+        OcppJson.PutBool(o, "ok", ok)
+        OcppJson.PutInt(o, "status", sim.LastStatus)
+        OcppJson.PutStr(o, "version", sim.Version)
+        this.Reply(o)
+    }
+
+    public void Call(string action, string json) {
+        let o = OcppJson.NewObject()
+        let p: JsonValue = OcppJson.Parse(json)
+        if (p == null) {
+            OcppJson.PutBool(o, "ok", false)
+            OcppJson.PutStr(o, "error", "bad json")
+            this.Reply(o)
+            return
+        }
+        let r: OcppResult = this.Sim.Call(action, p)
+        OcppJson.PutBool(o, "ok", r.Ok)
+        if (r.Ok) { OcppJson.Put(o, "payload", r.Payload) }
+        OcppJson.PutStr(o, "error", r.ErrorCode)
+        this.Reply(o)
+    }
+
+    public void Pump(int ms) {
+        this.Sim.Pump(ms)
+        let o = OcppJson.NewObject()
+        OcppJson.Put(o, "received", this.Seen)
+        this.Seen = OcppJson.NewArray()
+        this.Reply(o)
+    }
+
+    public void Run() {
+        var going: bool = true
+        while (going) {
+            let line: string = Console.ReadLine()
+            let cmd: string = Shell.Word(line, 0)
+            if (cmd == "connect") {
+                this.Connect(Shell.Word(line, 1), Shell.Word(line, 2), String_ToInt(Shell.Word(line, 3)))
+            } else if (cmd == "call") {
+                this.Call(Shell.Word(line, 1), Shell.Tail(line, 2))
+            } else if (cmd == "pump") {
+                this.Pump(String_ToInt(Shell.Word(line, 1)))
+            } else if (cmd == "answer") {
+                this.Answers.Set(Shell.Word(line, 1), OcppJson.Parse(Shell.Tail(line, 2)))
+                let o = OcppJson.NewObject()
+                OcppJson.PutBool(o, "ok", true)
+                this.Reply(o)
+            } else {
+                going = false
+            }
+        }
+        if (this.Sim != null) { this.Sim.Close() }
+    }
+}
+
+public class Program {
+    public static void Main() {
+        let sh = new Shell()
+        sh.Run()
+    }
+}
