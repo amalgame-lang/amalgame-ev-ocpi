@@ -868,6 +868,22 @@ public class Program {
             return 0
         }
         Threading.ThreadSpawn(ocpi, 0)
+        // SIGTERM / SIGINT: the OCPI server (net-http) and the CSMS
+        // (amalgame-ev-ocpp) each install a handler and the last one
+        // wins. net-http's flag is private to the code of each package, so
+        // with its handler the CSMS never hears the signal and the process
+        // keeps the OCPP port (and with SO_REUSEPORT a new bridge on that
+        // port shares the stations with it). Wait until the OCPI server
+        // answers before starting the CSMS: its handler comes last, the
+        // CSMS shuts down gracefully and Main returns, which ends the
+        // OCPI threads too.
+        var up: bool = false
+        var tries: int = 0
+        while (!up && tries < 100) {
+            let resp: HttpResponse = HttpClient.Request("GET", "http://127.0.0.1:" + String_FromInt(ocpiPort) + "/ocpi/versions").Timeout(1000).Send()
+            if (resp.StatusCode != 0) { up = true } else { Ocpi.SleepMs(50) }
+            tries = tries + 1
+        }
         Console.WriteLine("OCPP on " + String_FromInt(ocppPort) + ", OCPI on " + url)
         let rc: int = csms.Serve()
         Console.WriteLine("bridge stopped rc=" + String_FromInt(rc))

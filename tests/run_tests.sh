@@ -91,6 +91,29 @@ tally() {   # tally <output>
 
 wait_port() { for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 
+# Servers listen with SO_REUSEPORT (amalgame-net-http): a second server on
+# a port that is still taken (a concurrent run, a server of an earlier run
+# that did not stop) binds without an error and the kernel shares the
+# connections between the two. Fail loudly instead.
+ports_free() {   # ports_free <name> <port>...
+    local name="$1" p; shift
+    for p in "$@"; do
+        if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+            echo -e "${RED}FAIL${NC} $name: port $p is already in use (another run on the same ports?)"; FAIL=$((FAIL + 1))
+            return 1
+        fi
+    done
+}
+
+# SIGTERM, then wait for the exit (a server that outlives its run keeps
+# its ports and takes connections of the next run).
+stop() {   # stop <name> <pid>
+    kill "$2" 2>/dev/null
+    for _ in $(seq 1 150); do kill -0 "$2" 2>/dev/null || { wait "$2" 2>/dev/null; return 0; }; sleep 0.1; done
+    echo -e "${RED}FAIL${NC} $1 did not stop within 15 s of SIGTERM"; FAIL=$((FAIL + 1))
+    kill -9 "$2" 2>/dev/null; wait "$2" 2>/dev/null
+}
+
 crashed() {   # crashed <log>
     if grep -qiE "segmentation|abort|unhandled|double free" "$1"; then
         echo -e "${RED}FAIL${NC} $(basename "$1") shows a crash:"; tail -5 "$1"; FAIL=$((FAIL + 1))
@@ -108,13 +131,13 @@ if build unit_test; then
 fi
 
 echo; echo "── CPO against fake eMSPs, 2.1.1 / 2.2.1 / 2.3.0 ──"
-if build cpo_server; then
+if build cpo_server && ports_free cpo_server "$P0"; then
     "$PROJ/cpo_server" "$P0" > "$BUILD_DIR/cpo.log" 2>&1 & CPID=$!; PIDS="$PIDS $CPID"
     wait_port "$P0"
     OUT="$(cd "$PROJ" && timeout 300 python3 emsp_test.py "$P0" $((P0 + 11)) 2>&1)"
     tally "$OUT"
     echo "$OUT" | grep -E '^PASS: [0-9]+ FAIL: 0$' >/dev/null || { echo -e "${RED}FAIL${NC} emsp_test.py did not pass"; echo "$OUT" | tail -3; FAIL=$((FAIL + 1)); }
-    kill "$CPID" 2>/dev/null
+    stop cpo_server "$CPID"
     crashed "$BUILD_DIR/cpo.log"
 fi
 
@@ -134,7 +157,8 @@ else
 fi
 
 echo; echo "── OCPP <-> OCPI bridge (examples/bridge) ──"
-if [[ "$OPT" == *amalgame-ev-ocpp* ]] && [[ "$OPT" == *amalgame-net-websocket* ]] && build bridge "$PKG_ROOT/examples/bridge"; then
+if [[ "$OPT" == *amalgame-ev-ocpp* ]] && [[ "$OPT" == *amalgame-net-websocket* ]] && build bridge "$PKG_ROOT/examples/bridge" \
+   && ports_free bridge $((P0 + 2)) $((P0 + 3)); then
     echo -e "  ${GREEN}PASS${NC} examples/bridge builds"; PASS=$((PASS + 1))
     cp "$SCRIPT_DIR/bridge_test.py" "$PROJ/"
     STATION=""
@@ -143,11 +167,11 @@ if [[ "$OPT" == *amalgame-ev-ocpp* ]] && [[ "$OPT" == *amalgame-net-websocket* ]
     wait_port $((P0 + 3))
     OUT="$(cd "$PROJ" && timeout 180 python3 bridge_test.py $((P0 + 3)) $((P0 + 16)) $((P0 + 2)) $STATION 2>&1)"
     tally "$OUT"
-    echo "$OUT" | grep -E '^PASS: [0-9]+ FAIL: 0$' >/dev/null || { echo -e "${RED}FAIL${NC} bridge_test.py did not pass"; echo "$OUT" | tail -3; FAIL=$((FAIL + 1)); }
-    kill "$BPID" 2>/dev/null
+    echo "$OUT" | grep -E '^PASS: [0-9]+ FAIL: 0$' >/dev/null || { echo -e "${RED}FAIL${NC} bridge_test.py did not pass"; echo "$OUT" | tail -3; echo "  bridge.log:"; tail -20 "$BUILD_DIR/bridge.log" | sed "s/^/    /"; FAIL=$((FAIL + 1)); }
+    stop bridge "$BPID"
     crashed "$BUILD_DIR/bridge.log"
 else
-    echo "  amalgame-ev-ocpp / amalgame-net-websocket not found: skipped"
+    [[ "$OPT" == *amalgame-ev-ocpp* ]] && [[ "$OPT" == *amalgame-net-websocket* ]] || echo "  amalgame-ev-ocpp / amalgame-net-websocket not found: skipped"
 fi
 
 echo

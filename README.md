@@ -223,6 +223,10 @@ Result on WSL2 Debian, amc 0.9.5 and 0.9.6: 529 passed, 0 failed
 package objects to `$TMPDIR/amc-pkg-<amc version>-<name>.o`, and two
 concurrent builds of different revisions of this package with the same
 amc can otherwise link each other's objects (seen as crashes).
+It also fails when one of its ports is already taken: the servers listen
+with SO_REUSEPORT, so a second server on a busy port (a concurrent run on
+the same `OCPI_TEST_PORT`, a server left over by an earlier run) binds
+without an error and shares the connections with the first one.
 
 ### Load
 

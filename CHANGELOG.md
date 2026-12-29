@@ -48,10 +48,17 @@
     transaction quoting it (1.6: the same idTag) gets the command's token,
     `auth_method` COMMAND and `authorization_reference`; UNLOCK_CONNECTOR
     passes the connector id.
+  - stops on SIGTERM / SIGINT: the CSMS starts once the OCPI server
+    answers, so that its signal handler is the one installed last (with
+    net-http's, the CSMS never heard the signal and the process kept the
+    OCPP port; with SO_REUSEPORT the next bridge on that port shared its
+    stations with the old one).
 - Load test (`tests/load/`, `docs/load.md`): fake eMSPs pulling the lists
   and pushing tokens while the CPO pushes EVSE status changes.
 - `tests/run_tests.sh` builds with a private `TMPDIR` (amc's package
-  objects in `$TMPDIR` are shared by concurrent builds).
+  objects in `$TMPDIR` are shared by concurrent builds), fails when a port
+  it needs is already taken (listeners use SO_REUSEPORT, so a second
+  server would share it silently) and waits for its servers to stop.
 
 ## v0.1.0
 
